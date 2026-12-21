@@ -1,0 +1,9 @@
+[project]
+name = "deductive-ai-coder-backend"
+version = "0.2.0a1"
+description = "FastAPI backend for Deductive AI Coder v2"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

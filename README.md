@@ -1,162 +1,73 @@
-# Deductive AI Coder — MVP
+# Deductive AI Coder (v2)
 
-A transparent Streamlit research prototype for **deductive qualitative coding with a human-in-the-loop calibration workflow**.
+**Deductive AI Coder** is a transparent, researcher-controlled web platform for **deductive qualitative text and content coding** using a structured, human-in-the-loop workflow.
 
-The application has three stages:
+> **Archive notice:** The earlier Streamlit MVP prototype (`v0.1.0`) remains preserved and inspectable under Git tag [`v0.1-mvp-archive`](https://github.com/avivbarnoy/deductive-ai-coder/releases/tag/v0.1-mvp-archive).
 
-1. **Protocol Co-Design** — define a study, build/edit a structured deductive codebook manually or with Gemini, optionally grounding co-design in uploaded literature/source files, then freeze a protocol version.
-2. **Calibration** — compare Gemini coding with one or two human coders, inspect individual AI decisions on demand, and use disagreement cases to propose protocol refinements.
-3. **Full Dataset Coding** — apply a frozen protocol version to a CSV, Excel, or SPSS dataset and export coded data plus a machine-readable audit record.
+## Guided 5-Stage Workflow
 
-This repository is intentionally an **MVP rather than a production qualitative-analysis platform**. The code is separated into small modules so the prototype can be tested now and extended later.
+1. **Stage 0: Triage & Responsible Data** — Assess dataset suitability, screen for personal identifiers/sensitive content, configure study metadata, and prepare clean analysis units.
+2. **Stage 1: Codebook Co-Design** — Operationalize theory-driven deductive categories, inclusion/exclusion criteria, edge-case rules, and anchor examples before freezing a protocol version.
+3. **Stage 2: Calibration & Intercoder Reliability** — Benchmark AI coding against human coders on a calibration subset, inspect disagreements, compute reliability metrics, and refine the codebook iteratively.
+4. **Stage 3: Frozen-Protocol Full Dataset Coding** — Apply an immutable, frozen protocol version across the full dataset with quota controls and complete per-row provenance.
+5. **Stage 4: Report & Methodological Appendix** — Export coded datasets alongside a reproducible methodological appendix and audit trail suitable for peer-reviewed publication.
 
-## Design principles
-
-- **No study topic is hard-coded.** The codebook is project data, not Python constants.
-- **Deductive coding first.** The MVP does not attempt general inductive/thematic analysis.
-- **Researchers remain decision-makers.** Gemini proposes/refines; the researcher edits and freezes protocols.
-- **Versioned protocols.** Calibration and batch coding use an immutable snapshot. A revised draft must be frozen as a new version.
-- **Structured AI output.** Coding decisions are parsed as validated JSON code IDs rather than extracted from free-form prose.
-- **Server-side API key.** Test users do not enter or receive the Gemini key.
-- **Minimal raw-data retention by the app.** Raw calibration and batch data are kept in the active Streamlit session and are not embedded in downloadable project JSON files.
-
-## Repository structure
+## Repository Structure
 
 ```text
 .
-├── app.py                          # Streamlit interface / workflow
-├── requirements.txt
-├── DESIGN_NOTES.md                 # MVP scope and architecture rationale
-├── SECURITY_AND_PRIVACY.md         # Deployment/data-flow notes
-├── .streamlit/
-│   └── secrets.toml.example       # Safe configuration template (no real key)
-├── src/deductive_ai_coder/
-│   ├── models.py                  # Project, codebook, protocol-version models
-│   ├── gemini_client.py           # Gemini adapter
-│   ├── prompts.py                 # Transparent prompt construction
-│   ├── reliability.py             # Agreement calculations
-│   ├── data_io.py                 # CSV/Excel/SPSS I/O
-│   ├── text_extract.py            # PDF/DOCX/TXT/MD source extraction
-│   ├── project_io.py              # Portable project JSON
-│   └── audit.py                   # Reproducibility/audit record
-└── tests/
-    └── test_core.py
+├── backend/                # FastAPI (Python 3.11+) API, config, SQLite/Firestore storage, pytest suite
+├── frontend/               # React + TypeScript + Vite + Tailwind CSS academic UI shell
+├── docs/                   # Security, privacy, and methodology documentation
+├── Dockerfile              # Multi-stage Cloud Run container (frontend build + FastAPI server)
+├── .env.example            # Environment variable reference
+├── CHANGELOG.md
+└── LICENSE
 ```
 
-## Local setup
+## Local Development
 
-Python 3.11+ is recommended.
+### Backend (FastAPI)
 
 ```bash
+cd backend
 python -m venv .venv
-# Windows: .venv\Scripts\activate
+# Windows PowerShell: .\.venv\Scripts\Activate.ps1
 # macOS/Linux: source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
+uvicorn app.main:app --reload --port 8000
 ```
 
-Create the local secret file:
+Run backend tests:
 
 ```bash
-cp .streamlit/secrets.toml.example .streamlit/secrets.toml
+cd backend
+pytest
 ```
 
-On Windows, simply copy the example file manually and rename it to `secrets.toml`.
-
-Add your Gemini key to `.streamlit/secrets.toml`, then run:
+### Frontend (React + Vite)
 
 ```bash
-streamlit run app.py
+cd frontend
+npm install
+npm run dev
 ```
 
-The real `.streamlit/secrets.toml` is ignored by Git and must **not** be committed.
+Build production frontend assets (including TypeScript type-checking):
 
-## Deployment
+```bash
+cd frontend
+npm run build
+```
 
-The app reads:
+When `frontend/dist/` is present, FastAPI automatically serves the compiled frontend alongside `/api/*` endpoints so a single container hosts both UI and API on Google Cloud Run.
 
-- `GEMINI_API_KEY` — required for AI functions
-- `GEMINI_MODEL` — defaults to `gemini-3.8-flash`
-- `MAX_BATCH_ROWS` — defaults to 1000
-- `MAX_CALIBRATION_ROWS` — defaults to 100
+## Documentation
 
-These may be configured through Streamlit secrets or equivalent server environment variables. A centrally managed API key means users can consume the owner's API quota, so an open public deployment needs additional access control, quotas, authentication, or a different payment/API-key model. The MVP deliberately does not solve that product-level problem yet.
-
-## What is sent to Gemini?
-
-Only actions that use AI send material to the configured Gemini service.
-
-Depending on the action, that can include:
-
-- project/research context;
-- the current codebook and coding instructions;
-- literature/source text supplied for protocol co-design;
-- calibration case text and optional case context;
-- selected disagreement cases for protocol refinement;
-- full-dataset text and the case-level context columns explicitly selected by the researcher.
-
-Human-code comparisons used in refinement may also be included in the refinement request.
-
-The application requires a user acknowledgement before AI calls. That acknowledgement is **not** a substitute for ethics approval, data-processing agreements, institutional policy, informed consent, or research-data-management review where those are required.
-
-## What is stored?
-
-### Downloadable project JSON
-
-The project file contains:
-
-- project description;
-- codebook draft;
-- frozen protocol versions;
-- general coding instructions;
-- limited calibration summary metrics;
-- names of literature/source files used during the session.
-
-It intentionally does **not** store raw participant calibration text, full datasets, or extracted literature text.
-
-### Active Streamlit session
-
-Uploaded/extracted material and coding results may remain in the current server session while the app is in use. The MVP does not implement a persistent database.
-
-### Provider-side processing
-
-The Gemini adapter sends each request with `store=False`, so this MVP does not use the Interactions API's optional server-side conversation storage. Other provider-side processing, abuse monitoring, legal retention, and applicable terms remain governed by the configured Gemini service and account/project. Researchers/deployers must assess whether the configured service is appropriate for their data.
-
-## Reliability/calibration scope
-
-For **single-code nominal coding**, the MVP reports raw agreement and Cohen's kappa for:
-
-- Human 1 vs AI;
-- Human 2 vs AI (when used);
-- Human 1 vs Human 2 (when used).
-
-For **multi-code coding**, it reports exact-set agreement and mean Jaccard similarity. These metrics are deliberately descriptive; the app does not impose an automatic threshold declaring a protocol "validated."
-
-## Known MVP limitations
-
-- No authentication, user accounts, database, or multi-user project collaboration.
-- One Gemini provider/model configuration per deployment.
-- No guaranteed deterministic replication: hosted model behavior can change even when a model name remains constant.
-- Literature extraction is text-based; scanned PDFs without embedded text need OCR outside the app.
-- Uploaded literature is truncated in the co-design prompt after a safety/cost limit.
-- No inductive code generation pipeline beyond researcher-directed deductive co-design.
-- Multi-code human entry is comma-separated rather than a richer multi-select interface.
-- SPSS variable names may be sanitized during export; the app displays the mapping when changes are necessary.
-- API/network/provider failures are recorded as errors rather than silently converted into an "uncodable" category.
-- Public deployment with a centrally funded key needs abuse/cost controls beyond the row limits included here.
-
-## Transparency and reproducibility
-
-The full prompt-building logic is visible in `src/deductive_ai_coder/prompts.py`. The default provider adapter uses the current Gemini Interactions API with structured JSON output; the model name is server-configurable. The Gemini adapter is isolated in `gemini_client.py`, making later provider substitution possible without redesigning the research workflow.
-
-Each full coding run can export an audit JSON containing the frozen protocol snapshot, protocol version, model name, text/context-column configuration, timestamp, and number of rows processed. The participant dataset itself is not duplicated into that audit file.
+- [Security & Privacy](docs/SECURITY_AND_PRIVACY.md)
+- [Methodology Sources](docs/METHODOLOGY_SOURCES.md)
+- [Changelog](CHANGELOG.md)
 
 ## License
 
-No open-source license has been selected in this MVP repository. **Source visibility does not by itself grant reuse rights.** Before public release, choose an explicit license that fits the intended research/product strategy and funder/institutional requirements.
-
-## Prototype robustness notes
-
-- Gemini coding responses are constrained to the exact code IDs in the active frozen protocol using a JSON Schema enum.
-- The local validator accepts only exact IDs or conservative wrappers such as `CODE A` / `ID: A`; it never fuzzy-matches labels to IDs.
-- Calibration shows visible per-case progress and surfaces API/validation failures in an `AI Error` column rather than failing silently.
-
+MIT License — see [LICENSE](LICENSE).
