@@ -62,6 +62,19 @@ npm run build
 
 When `frontend/dist/` is present, FastAPI automatically serves the compiled frontend alongside `/api/*` endpoints so a single container hosts both UI and API on Google Cloud Run.
 
+## Cloud Run Production Environment Variables
+
+For single-origin EU Cloud Run deployments (where FastAPI serves both the built frontend and `/api/*`), configure the service with:
+
+| Variable | Recommended Production Value | Purpose |
+| --- | --- | --- |
+| `STORAGE_BACKEND` | `firestore` | Enables Google Cloud Firestore persistence instead of local SQLite |
+| `GCP_PROJECT_ID` | `<your-gcp-project-id>` | Target Google Cloud project hosting Firestore |
+| `FIRESTORE_DATABASE` | `deductive-ai-coder` | Dedicated named Firestore database for isolation in shared GCP projects |
+| `FIRESTORE_COLLECTION_PREFIX` | `dac_v2_` | Collection namespace prefix (`dac_v2_invites`, `dac_v2_projects`) |
+| `CORS_ORIGINS` | `[]` | Disables cross-origin CORS headers for single-origin production serving |
+| `GEMINI_API_KEY` | *(Secret Manager secret)* | Server-side-only Gemini API credential (never exposed to clients) |
+
 ## Documentation
 
 - [Security & Privacy](docs/SECURITY_AND_PRIVACY.md)

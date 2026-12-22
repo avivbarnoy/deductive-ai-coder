@@ -9,20 +9,25 @@ from app.storage.base import (
     InviteInactiveError,
     InviteNotFoundError,
     InviteRecord,
+    ProjectAlreadyExistsError,
     ProjectMetadata,
     QuotaExceededError,
+    normalize_invite_code,
     utc_now,
+    validate_invite_code,
+    validate_row_quota,
+    validate_rows_to_consume,
 )
-
-
-def _normalize_code(code: str) -> str:
-    return code.strip()
 
 
 def _parse_datetime(value: Any) -> datetime:
     if isinstance(value, datetime):
         return value
     return datetime.fromisoformat(str(value))
+
+
+def _is_already_exists_error(exc: Exception) -> bool:
+    return "AlreadyExists" in type(exc).__name__ or "already exists" in str(exc).lower()
 
 
 class FirestoreStore(BaseStore):
@@ -105,17 +110,14 @@ class FirestoreStore(BaseStore):
         label: str = "",
         is_active: bool = True,
     ) -> InviteRecord:
-        normalized = _normalize_code(code)
-        if not normalized:
-            raise ValueError("Invite code must not be empty.")
-        if row_quota < 0:
-            raise ValueError("row_quota must be non-negative.")
+        normalized = validate_invite_code(code)
+        validated_quota = validate_row_quota(row_quota)
 
         now = utc_now()
         record = InviteRecord(
             code=normalized,
             label=label.strip(),
-            row_quota=row_quota,
+            row_quota=validated_quota,
             rows_used=0,
             is_active=is_active,
             created_at=now,
@@ -134,14 +136,14 @@ class FirestoreStore(BaseStore):
         try:
             doc_ref.create(payload)
         except Exception as exc:
-            if "AlreadyExists" in type(exc).__name__ or "already exists" in str(exc).lower():
+            if _is_already_exists_error(exc):
                 raise InviteAlreadyExistsError(f"Invite code already exists: {normalized}") from exc
             raise
         return record
 
     def get_invite(self, code: str) -> InviteRecord | None:
-        normalized = _normalize_code(code)
-        if not normalized:
+        normalized = normalize_invite_code(code)
+        if normalized is None:
             return None
         snapshot = (
             self._get_client()
@@ -161,9 +163,10 @@ class FirestoreStore(BaseStore):
         return invite
 
     def consume_quota(self, code: str, rows: int) -> InviteRecord:
-        normalized = _normalize_code(code)
-        if rows <= 0:
-            raise ValueError("rows to consume must be a positive integer.")
+        validated_rows = validate_rows_to_consume(rows)
+        normalized = normalize_invite_code(code)
+        if normalized is None:
+            raise InviteNotFoundError("Invite code not found.")
 
         from google.cloud import firestore
 
@@ -179,12 +182,12 @@ class FirestoreStore(BaseStore):
             record = self._doc_to_invite(snapshot.to_dict() or {})
             if not record.is_active:
                 raise InviteInactiveError(f"Invite code is inactive: {normalized}")
-            if record.remaining_rows < rows:
+            if record.remaining_rows < validated_rows:
                 raise QuotaExceededError(
-                    f"Requested {rows} rows, but only {record.remaining_rows} remaining."
+                    f"Requested {validated_rows} rows, but only {record.remaining_rows} remaining."
                 )
             now = utc_now()
-            new_rows_used = record.rows_used + rows
+            new_rows_used = record.rows_used + validated_rows
             txn.update(
                 doc_ref,
                 {
@@ -197,23 +200,31 @@ class FirestoreStore(BaseStore):
         return _update_in_transaction(transaction)
 
     def create_project(self, project: ProjectMetadata) -> ProjectMetadata:
+        normalized_owner = validate_invite_code(project.owner_invite_code)
+        stored_project = project.model_copy(update={"owner_invite_code": normalized_owner})
         doc_ref = (
             self._get_client()
             .collection(self.projects_collection_name)
-            .document(project.project_id)
+            .document(stored_project.project_id)
         )
-        doc_ref.set(
-            {
-                "project_id": project.project_id,
-                "title": project.title,
-                "owner_invite_code": _normalize_code(project.owner_invite_code),
-                "current_stage": project.current_stage,
-                "protocol_version": project.protocol_version,
-                "created_at": project.created_at.isoformat(),
-                "updated_at": project.updated_at.isoformat(),
-            }
-        )
-        return project
+        payload = {
+            "project_id": stored_project.project_id,
+            "title": stored_project.title,
+            "owner_invite_code": stored_project.owner_invite_code,
+            "current_stage": stored_project.current_stage,
+            "protocol_version": stored_project.protocol_version,
+            "created_at": stored_project.created_at.isoformat(),
+            "updated_at": stored_project.updated_at.isoformat(),
+        }
+        try:
+            doc_ref.create(payload)
+        except Exception as exc:
+            if _is_already_exists_error(exc):
+                raise ProjectAlreadyExistsError(
+                    f"Project already exists: {stored_project.project_id}"
+                ) from exc
+            raise
+        return stored_project
 
     def get_project(self, project_id: str) -> ProjectMetadata | None:
         snapshot = (
@@ -229,7 +240,14 @@ class FirestoreStore(BaseStore):
     def list_projects(self, owner_invite_code: str | None = None) -> list[ProjectMetadata]:
         collection = self._get_client().collection(self.projects_collection_name)
         if owner_invite_code is not None:
-            query = collection.where("owner_invite_code", "==", _normalize_code(owner_invite_code))
+            normalized_owner = normalize_invite_code(owner_invite_code)
+            if normalized_owner is None:
+                return []
+            from google.cloud.firestore_v1.base_query import FieldFilter
+
+            query = collection.where(
+                filter=FieldFilter("owner_invite_code", "==", normalized_owner)
+            )
             docs = query.stream()
         else:
             docs = collection.stream()

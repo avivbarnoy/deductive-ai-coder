@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from pathlib import Path
+from typing import Any
 
 import pytest
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.testclient import TestClient
+from google.cloud.firestore_v1.base_query import FieldFilter
 
 from app.core.config import Settings
 from app.main import create_app
@@ -11,11 +16,143 @@ from app.storage.base import (
     InviteAlreadyExistsError,
     InviteInactiveError,
     InviteNotFoundError,
+    ProjectAlreadyExistsError,
     ProjectMetadata,
     QuotaExceededError,
 )
 from app.storage.firestore_store import FirestoreStore
 from app.storage.sqlite_store import SQLiteStore
+
+UNSAFE_INVITE_CODES = [
+    "bad/code",
+    "..",
+    ".",
+    "__reserved__",
+    "has space",
+    "ab",
+    "a" * 65,
+    "bad\ncode",
+    "bad\x00code",
+    "\x0bPILOT-2026",
+]
+
+
+class FakeAlreadyExistsError(Exception):
+    """Test double matching Firestore AlreadyExists error naming."""
+
+
+class FakeDocumentSnapshot:
+    def __init__(self, data: dict[str, Any] | None) -> None:
+        self._data = deepcopy(data) if data is not None else None
+
+    @property
+    def exists(self) -> bool:
+        return self._data is not None
+
+    def to_dict(self) -> dict[str, Any] | None:
+        return deepcopy(self._data) if self._data is not None else None
+
+
+class FakeDocumentReference:
+    def __init__(self, collection: FakeCollection, doc_id: str) -> None:
+        self._collection = collection
+        self._doc_id = doc_id
+
+    def create(self, payload: dict[str, Any]) -> None:
+        if self._doc_id in self._collection.docs:
+            raise FakeAlreadyExistsError(f"Document already exists: {self._doc_id}")
+        self._collection.docs[self._doc_id] = deepcopy(payload)
+
+    def get(self, transaction: Any | None = None) -> FakeDocumentSnapshot:
+        _ = transaction
+        return FakeDocumentSnapshot(self._collection.docs.get(self._doc_id))
+
+    def set(self, payload: dict[str, Any]) -> None:
+        self._collection.docs[self._doc_id] = deepcopy(payload)
+
+
+class FakeQuery:
+    def __init__(self, docs: list[dict[str, Any]]) -> None:
+        self._docs = docs
+
+    def stream(self) -> list[FakeDocumentSnapshot]:
+        return [FakeDocumentSnapshot(doc) for doc in self._docs]
+
+
+class FakeCollection:
+    def __init__(self, name: str, client: FakeFirestoreClient) -> None:
+        self.name = name
+        self._client = client
+        self.docs: dict[str, dict[str, Any]] = {}
+        self.where_filters: list[FieldFilter] = []
+
+    def document(self, doc_id: str) -> FakeDocumentReference:
+        self._client.document_calls.append((self.name, doc_id))
+        if "/" in doc_id or doc_id in {".", ".."} or (doc_id.startswith("__") and doc_id.endswith("__")):
+            raise AssertionError(f"Unsafe Firestore document ID reached SDK: {doc_id!r}")
+        return FakeDocumentReference(self, doc_id)
+
+    def where(self, *args: Any, filter: Any = None) -> FakeQuery:
+        assert not args, "Positional .where() arguments are deprecated; use filter=FieldFilter(...)."
+        assert isinstance(filter, FieldFilter), f"Expected FieldFilter, got {type(filter)!r}"
+        self.where_filters.append(filter)
+        if filter.op_string != "==":
+            raise NotImplementedError(f"Unsupported operator in test double: {filter.op_string}")
+        matched = [
+            doc for doc in self.docs.values() if doc.get(filter.field_path) == filter.value
+        ]
+        return FakeQuery(matched)
+
+    def stream(self) -> list[FakeDocumentSnapshot]:
+        return [FakeDocumentSnapshot(doc) for doc in self.docs.values()]
+
+
+class FakeTransaction:
+    def __init__(self) -> None:
+        self._read_only = False
+        self._max_attempts = 1
+        self._id: bytes | None = None
+        self._pending_updates: list[tuple[FakeDocumentReference, dict[str, Any]]] = []
+
+    def _clean_up(self) -> None:
+        self._pending_updates.clear()
+        self._id = None
+
+    def _begin(self, retry_id: Any = None) -> None:
+        _ = retry_id
+        self._id = b"fake-txn"
+        self._pending_updates.clear()
+
+    def update(self, doc_ref: FakeDocumentReference, updates: dict[str, Any]) -> None:
+        self._pending_updates.append((doc_ref, deepcopy(updates)))
+
+    def _commit(self) -> None:
+        for doc_ref, updates in self._pending_updates:
+            current = doc_ref._collection.docs[doc_ref._doc_id]
+            current.update(updates)
+        self._pending_updates.clear()
+        self._id = None
+
+    def _rollback(self) -> None:
+        self._pending_updates.clear()
+        self._id = None
+
+
+class FakeFirestoreClient:
+    def __init__(self) -> None:
+        self.collections: dict[str, FakeCollection] = {}
+        self.document_calls: list[tuple[str, str]] = []
+
+    def collection(self, name: str) -> FakeCollection:
+        if name not in self.collections:
+            self.collections[name] = FakeCollection(name, self)
+        return self.collections[name]
+
+    def transaction(self) -> FakeTransaction:
+        return FakeTransaction()
+
+    def close(self) -> None:
+        return None
 
 
 def _make_settings(
@@ -76,7 +213,7 @@ def test_health_endpoint_with_gemini_key_sets_configured_true(tmp_path: Path) ->
     assert secret_key not in response.text
 
 
-def test_sqlite_store_invite_lifecycle_and_quota_decrement(tmp_path: Path) -> None:
+def test_sqlite_store_invite_lifecycle_quota_and_duplicate_projects(tmp_path: Path) -> None:
     store = SQLiteStore(db_path=tmp_path / "invites.sqlite3")
     store.initialize()
     try:
@@ -92,7 +229,7 @@ def test_sqlite_store_invite_lifecycle_and_quota_decrement(tmp_path: Path) -> No
         with pytest.raises(InviteAlreadyExistsError):
             store.create_invite(code="PILOT-2026", row_quota=100)
 
-        # Valid invite verifies
+        # Valid invite verifies (trimming surrounding whitespace)
         verified = store.verify_invite("  PILOT-2026  ")
         assert verified is not None
         assert verified.remaining_rows == 250
@@ -111,11 +248,19 @@ def test_sqlite_store_invite_lifecycle_and_quota_decrement(tmp_path: Path) -> No
         assert after_first.rows_used == 100
         assert after_first.remaining_rows == 150
 
+        # Excess quota request while balance is positive leaves balance unchanged
+        with pytest.raises(QuotaExceededError):
+            store.consume_quota("PILOT-2026", 151)
+        unchanged = store.get_invite("PILOT-2026")
+        assert unchanged is not None
+        assert unchanged.rows_used == 100
+        assert unchanged.remaining_rows == 150
+
         after_second = store.consume_quota("PILOT-2026", 150)
         assert after_second.rows_used == 250
         assert after_second.remaining_rows == 0
 
-        # Over-quota request fails without mutating usage
+        # Over-quota request at zero remaining fails without mutating usage
         with pytest.raises(QuotaExceededError):
             store.consume_quota("PILOT-2026", 1)
         still_zero = store.get_invite("PILOT-2026")
@@ -123,13 +268,11 @@ def test_sqlite_store_invite_lifecycle_and_quota_decrement(tmp_path: Path) -> No
         assert still_zero.rows_used == 250
         assert still_zero.remaining_rows == 0
 
-        # Unknown invite and non-positive rows raise clear errors
+        # Unknown invite raises InviteNotFoundError
         with pytest.raises(InviteNotFoundError):
             store.consume_quota("NO-SUCH-CODE", 1)
-        with pytest.raises(ValueError):
-            store.consume_quota("PILOT-2026", 0)
 
-        # Project metadata round-trip
+        # Project metadata round-trip and duplicate rejection
         project = ProjectMetadata(
             project_id="proj-001",
             title="Parliamentary Framing Study",
@@ -138,6 +281,9 @@ def test_sqlite_store_invite_lifecycle_and_quota_decrement(tmp_path: Path) -> No
             protocol_version="v1.0",
         )
         store.create_project(project)
+        with pytest.raises(ProjectAlreadyExistsError):
+            store.create_project(project)
+
         fetched = store.get_project("proj-001")
         assert fetched is not None
         assert fetched.title == "Parliamentary Framing Study"
@@ -148,7 +294,175 @@ def test_sqlite_store_invite_lifecycle_and_quota_decrement(tmp_path: Path) -> No
         store.close()
 
 
-def test_verify_invite_endpoint_success_and_rejection(tmp_path: Path) -> None:
+def test_sqlite_store_concurrent_quota_consumption(tmp_path: Path) -> None:
+    store = SQLiteStore(db_path=tmp_path / "concurrent.sqlite3")
+    store.initialize()
+    try:
+        store.create_invite(code="CONCURRENT-01", row_quota=100, label="Concurrency Test")
+
+        def _try_consume(_: int) -> bool:
+            try:
+                store.consume_quota("CONCURRENT-01", 10)
+                return True
+            except QuotaExceededError:
+                return False
+
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            outcomes = list(pool.map(_try_consume, range(20)))
+
+        assert outcomes.count(True) == 10
+        assert outcomes.count(False) == 10
+        final_record = store.get_invite("CONCURRENT-01")
+        assert final_record is not None
+        assert final_record.rows_used == 100
+        assert final_record.remaining_rows == 0
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("bad_code", UNSAFE_INVITE_CODES)
+def test_unsafe_invite_codes_rejected_across_sqlite_firestore_and_api(
+    tmp_path: Path, bad_code: str
+) -> None:
+    # 1. SQLiteStore
+    sqlite_store = SQLiteStore(db_path=tmp_path / "unsafe.sqlite3")
+    sqlite_store.initialize()
+    try:
+        with pytest.raises(ValueError):
+            sqlite_store.create_invite(code=bad_code, row_quota=100)
+        assert sqlite_store.get_invite(bad_code) is None
+        assert sqlite_store.verify_invite(bad_code) is None
+        with pytest.raises(InviteNotFoundError):
+            sqlite_store.consume_quota(bad_code, 1)
+    finally:
+        sqlite_store.close()
+
+    # 2. Mocked FirestoreStore: must never call SDK .document() with unsafe IDs
+    fake_client = FakeFirestoreClient()
+    firestore_store = FirestoreStore(
+        project_id="shared-gcp-proj",
+        database="deductive-ai-coder",
+        collection_prefix="dac_v2_",
+        client=fake_client,
+    )
+    with pytest.raises(ValueError):
+        firestore_store.create_invite(code=bad_code, row_quota=100)
+    assert firestore_store.get_invite(bad_code) is None
+    assert firestore_store.verify_invite(bad_code) is None
+    with pytest.raises(InviteNotFoundError):
+        firestore_store.consume_quota(bad_code, 1)
+    assert fake_client.document_calls == []
+
+    # 3. API endpoint: clean 401 without touching SDK
+    settings = _make_settings(tmp_path)
+    app = create_app(settings=settings, store=firestore_store)
+    with TestClient(app) as client:
+        resp = client.post("/api/auth/verify-invite", json={"invite_code": bad_code})
+    assert resp.status_code == 401
+    assert resp.json() == {"detail": "Invalid or inactive invite code."}
+    assert fake_client.document_calls == []
+
+
+@pytest.mark.parametrize("bad_quota", [1.5, True, False, -1, -100])
+def test_invalid_row_quota_rejected_on_create_invite(tmp_path: Path, bad_quota: Any) -> None:
+    sqlite_store = SQLiteStore(db_path=tmp_path / "bad_quota.sqlite3")
+    sqlite_store.initialize()
+    try:
+        with pytest.raises(ValueError):
+            sqlite_store.create_invite(code="VALID-QUOTA-01", row_quota=bad_quota)
+    finally:
+        sqlite_store.close()
+
+    fake_client = FakeFirestoreClient()
+    firestore_store = FirestoreStore(client=fake_client)
+    with pytest.raises(ValueError):
+        firestore_store.create_invite(code="VALID-QUOTA-01", row_quota=bad_quota)
+    assert fake_client.document_calls == []
+
+
+@pytest.mark.parametrize("bad_rows", [1.5, True, False, 0, -1, -10])
+def test_invalid_rows_argument_rejected_on_consume_quota(tmp_path: Path, bad_rows: Any) -> None:
+    sqlite_store = SQLiteStore(db_path=tmp_path / "bad_consume.sqlite3")
+    sqlite_store.initialize()
+    try:
+        sqlite_store.create_invite(code="VALID-CONSUME-01", row_quota=100)
+        with pytest.raises(ValueError):
+            sqlite_store.consume_quota("VALID-CONSUME-01", bad_rows)
+        record = sqlite_store.get_invite("VALID-CONSUME-01")
+        assert record is not None
+        assert record.rows_used == 0
+    finally:
+        sqlite_store.close()
+
+    fake_client = FakeFirestoreClient()
+    firestore_store = FirestoreStore(client=fake_client)
+    firestore_store.create_invite(code="VALID-CONSUME-01", row_quota=100)
+    with pytest.raises(ValueError):
+        firestore_store.consume_quota("VALID-CONSUME-01", bad_rows)
+    fs_record = firestore_store.get_invite("VALID-CONSUME-01")
+    assert fs_record is not None
+    assert fs_record.rows_used == 0
+
+
+def test_firestore_store_isolation_quota_projects_and_field_filter() -> None:
+    settings = Settings(_env_file=None, STORAGE_BACKEND="firestore", GCP_PROJECT_ID="shared-gcp-proj")
+    fake_client = FakeFirestoreClient()
+    store = FirestoreStore(
+        project_id=settings.GCP_PROJECT_ID,
+        database=settings.FIRESTORE_DATABASE,
+        collection_prefix=settings.FIRESTORE_COLLECTION_PREFIX,
+        client=fake_client,
+    )
+    assert settings.GEMINI_DEFAULT_MODEL == "gemini-3.8-flash"
+    assert store.database == "deductive-ai-coder"
+    assert store.collection_prefix == "dac_v2_"
+    assert store.invites_collection_name == "dac_v2_invites"
+    assert store.projects_collection_name == "dac_v2_projects"
+
+    store.create_invite(code="FS-PILOT-01", row_quota=100, label="Firestore Pilot")
+    with pytest.raises(InviteAlreadyExistsError):
+        store.create_invite(code="FS-PILOT-01", row_quota=50)
+
+    after = store.consume_quota("FS-PILOT-01", 40)
+    assert after.rows_used == 40
+    assert after.remaining_rows == 60
+
+    # Excess quota leaves positive balance untouched
+    with pytest.raises(QuotaExceededError):
+        store.consume_quota("FS-PILOT-01", 61)
+    unchanged = store.get_invite("FS-PILOT-01")
+    assert unchanged is not None
+    assert unchanged.rows_used == 40
+    assert unchanged.remaining_rows == 60
+
+    # Project creation rejects duplicate project_id identically to SQLite
+    project_1 = ProjectMetadata(
+        project_id="fs-proj-1",
+        title="Media Framing Corpus",
+        owner_invite_code="FS-PILOT-01",
+        current_stage=2,
+    )
+    project_2 = ProjectMetadata(
+        project_id="fs-proj-2",
+        title="Policy Debate Corpus",
+        owner_invite_code="FS-PILOT-02",
+        current_stage=0,
+    )
+    store.create_project(project_1)
+    with pytest.raises(ProjectAlreadyExistsError):
+        store.create_project(project_1)
+    store.create_project(project_2)
+
+    # list_projects uses FieldFilter cleanly
+    filtered = store.list_projects(owner_invite_code="FS-PILOT-01")
+    assert [p.project_id for p in filtered] == ["fs-proj-1"]
+    projects_col = fake_client.collections["dac_v2_projects"]
+    assert len(projects_col.where_filters) == 1
+    assert projects_col.where_filters[0].field_path == "owner_invite_code"
+    assert projects_col.where_filters[0].value == "FS-PILOT-01"
+
+
+def test_verify_invite_endpoint_success_rejection_and_schema_validation(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path)
     store = SQLiteStore(db_path=tmp_path / "api_invites.sqlite3")
     app = create_app(settings=settings, store=store)
@@ -174,17 +488,15 @@ def test_verify_invite_endpoint_success_and_rejection(tmp_path: Path) -> None:
         assert updated_resp.json()["rows_used"] == 120
         assert updated_resp.json()["remaining_rows"] == 380
 
-        # Invalid code rejected
-        bad_resp = client.post("/api/auth/verify-invite", json={"invite_code": "INVALID-CODE"})
-        assert bad_resp.status_code == 401
+        # Invalid, inactive, and whitespace-only codes return 401
+        assert client.post("/api/auth/verify-invite", json={"invite_code": "INVALID-CODE"}).status_code == 401
+        assert client.post("/api/auth/verify-invite", json={"invite_code": "EUR-INACTIVE"}).status_code == 401
+        assert client.post("/api/auth/verify-invite", json={"invite_code": "   "}).status_code == 401
 
-        # Inactive code rejected
-        inactive_resp = client.post("/api/auth/verify-invite", json={"invite_code": "EUR-INACTIVE"})
-        assert inactive_resp.status_code == 401
-
-        # Whitespace-only code rejected
-        blank_resp = client.post("/api/auth/verify-invite", json={"invite_code": "   "})
-        assert blank_resp.status_code == 401
+        # Empty, missing, or oversized (>128) payloads return 422 at schema boundary
+        assert client.post("/api/auth/verify-invite", json={"invite_code": ""}).status_code == 422
+        assert client.post("/api/auth/verify-invite", json={}).status_code == 422
+        assert client.post("/api/auth/verify-invite", json={"invite_code": "A" * 129}).status_code == 422
 
 
 def test_no_endpoint_leaks_gemini_api_key_or_secrets(tmp_path: Path) -> None:
@@ -202,6 +514,7 @@ def test_no_endpoint_leaks_gemini_api_key_or_secrets(tmp_path: Path) -> None:
             client.get("/api/health"),
             client.post("/api/auth/verify-invite", json={"invite_code": "VALID-INVITE"}),
             client.post("/api/auth/verify-invite", json={"invite_code": "WRONG-INVITE"}),
+            client.post("/api/auth/verify-invite", json={"invite_code": ""}),
             client.get("/openapi.json"),
             client.get("/api/nonexistent-route"),
         ]
@@ -212,25 +525,34 @@ def test_no_endpoint_leaks_gemini_api_key_or_secrets(tmp_path: Path) -> None:
             assert sentinel_secret not in header_value
 
 
-def test_firestore_store_isolation_defaults() -> None:
-    settings = Settings(_env_file=None, STORAGE_BACKEND="firestore", GCP_PROJECT_ID="shared-gcp-proj")
-    store = FirestoreStore(
-        project_id=settings.GCP_PROJECT_ID,
-        database=settings.FIRESTORE_DATABASE,
-        collection_prefix=settings.FIRESTORE_COLLECTION_PREFIX,
-    )
-    assert settings.GEMINI_DEFAULT_MODEL == "gemini-3.8-flash"
-    assert store.database == "deductive-ai-coder"
-    assert store.collection_prefix == "dac_v2_"
-    assert store.invites_collection_name == "dac_v2_invites"
-    assert store.projects_collection_name == "dac_v2_projects"
+def test_cors_origins_empty_in_production_disables_cors_middleware(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Default local dev retains localhost Vite origins
+    dev_settings = Settings(_env_file=None, SQLITE_DB_PATH=str(tmp_path / "dev.sqlite3"))
+    assert "http://localhost:5173" in dev_settings.CORS_ORIGINS
+    assert "http://127.0.0.1:5173" in dev_settings.CORS_ORIGINS
+
+    # Explicit CORS_ORIGINS=[] env var produces empty list and omits CORSMiddleware
+    monkeypatch.setenv("CORS_ORIGINS", "[]")
+    prod_settings = Settings(_env_file=None, SQLITE_DB_PATH=str(tmp_path / "prod.sqlite3"))
+    assert prod_settings.CORS_ORIGINS == []
+
+    prod_app = create_app(settings=prod_settings)
+    assert not any(m.cls is CORSMiddleware for m in prod_app.user_middleware)
 
 
-def test_static_frontend_served_when_dist_present(tmp_path: Path) -> None:
+def test_static_frontend_spa_fallback_api_404_and_path_traversal_containment(tmp_path: Path) -> None:
+    outside_secret = tmp_path / "outside_secret.txt"
+    outside_secret.write_text("TOP_SECRET_OUTSIDE_DIST", encoding="utf-8")
+
     dist_dir = tmp_path / "frontend_dist"
     assets_dir = dist_dir / "assets"
     assets_dir.mkdir(parents=True)
-    (dist_dir / "index.html").write_text("<!doctype html><html><body>Deductive AI Coder</body></html>", encoding="utf-8")
+    (dist_dir / "index.html").write_text(
+        "<!doctype html><html><body>Deductive AI Coder SPA</body></html>",
+        encoding="utf-8",
+    )
     (assets_dir / "app.js").write_text("console.log('ok');", encoding="utf-8")
 
     settings = Settings(
@@ -242,15 +564,39 @@ def test_static_frontend_served_when_dist_present(tmp_path: Path) -> None:
     app = create_app(settings=settings)
 
     with TestClient(app) as client:
+        # Root & static assets
         root_resp = client.get("/")
         assert root_resp.status_code == 200
-        assert "Deductive AI Coder" in root_resp.text
+        assert "Deductive AI Coder SPA" in root_resp.text
 
         asset_resp = client.get("/assets/app.js")
         assert asset_resp.status_code == 200
         assert "console.log" in asset_resp.text
 
+        # SPA deep-link routes fall back to index.html
+        deep_link = client.get("/stage/2/calibration")
+        assert deep_link.status_code == 200
+        assert "Deductive AI Coder SPA" in deep_link.text
+
+        # Unmatched /api/* paths return JSON 404 (never HTML)
         missing_api = client.get("/api/does-not-exist")
         assert missing_api.status_code == 404
         assert missing_api.json() == {"detail": "Not found"}
 
+        missing_nested_api = client.get("/api/auth/nonexistent")
+        assert missing_nested_api.status_code == 404
+        assert missing_nested_api.json() == {"detail": "Not found"}
+
+        # Path traversal attempts never leak files outside frontend_dist
+        for traversal_path in [
+            "/../outside_secret.txt",
+            "/%2e%2e/outside_secret.txt",
+            "/assets/../../outside_secret.txt",
+        ]:
+            traversal_resp = client.get(traversal_path)
+            assert "TOP_SECRET_OUTSIDE_DIST" not in traversal_resp.text
+
+    # Direct invocation of the catch-all handler with an unnormalized relative traversal path
+    serve_route = next(route for route in app.routes if getattr(route, "path", None) == "/{full_path:path}")
+    direct_resp = serve_route.endpoint("../outside_secret.txt")
+    assert Path(direct_resp.path).resolve() == (dist_dir / "index.html").resolve()

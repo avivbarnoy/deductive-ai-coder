@@ -11,14 +11,15 @@ from app.storage.base import (
     InviteInactiveError,
     InviteNotFoundError,
     InviteRecord,
+    ProjectAlreadyExistsError,
     ProjectMetadata,
     QuotaExceededError,
+    normalize_invite_code,
     utc_now,
+    validate_invite_code,
+    validate_row_quota,
+    validate_rows_to_consume,
 )
-
-
-def _normalize_code(code: str) -> str:
-    return code.strip()
 
 
 class SQLiteStore(BaseStore):
@@ -106,17 +107,14 @@ class SQLiteStore(BaseStore):
         label: str = "",
         is_active: bool = True,
     ) -> InviteRecord:
-        normalized = _normalize_code(code)
-        if not normalized:
-            raise ValueError("Invite code must not be empty.")
-        if row_quota < 0:
-            raise ValueError("row_quota must be non-negative.")
+        normalized = validate_invite_code(code)
+        validated_quota = validate_row_quota(row_quota)
 
         now = utc_now()
         record = InviteRecord(
             code=normalized,
             label=label.strip(),
-            row_quota=row_quota,
+            row_quota=validated_quota,
             rows_used=0,
             is_active=is_active,
             created_at=now,
@@ -147,8 +145,8 @@ class SQLiteStore(BaseStore):
         return record
 
     def get_invite(self, code: str) -> InviteRecord | None:
-        normalized = _normalize_code(code)
-        if not normalized:
+        normalized = normalize_invite_code(code)
+        if normalized is None:
             return None
         with self._lock:
             conn = self._get_connection()
@@ -165,9 +163,10 @@ class SQLiteStore(BaseStore):
         return invite
 
     def consume_quota(self, code: str, rows: int) -> InviteRecord:
-        normalized = _normalize_code(code)
-        if rows <= 0:
-            raise ValueError("rows to consume must be a positive integer.")
+        validated_rows = validate_rows_to_consume(rows)
+        normalized = normalize_invite_code(code)
+        if normalized is None:
+            raise InviteNotFoundError("Invite code not found.")
 
         with self._lock:
             conn = self._get_connection()
@@ -179,7 +178,7 @@ class SQLiteStore(BaseStore):
                     SET rows_used = rows_used + ?, updated_at = ?
                     WHERE code = ? AND is_active = 1 AND (row_quota - rows_used) >= ?
                     """,
-                    (rows, now_iso, normalized, rows),
+                    (validated_rows, now_iso, normalized, validated_rows),
                 )
                 if cursor.rowcount == 1:
                     updated = conn.execute(
@@ -195,31 +194,38 @@ class SQLiteStore(BaseStore):
             if not existing.is_active:
                 raise InviteInactiveError(f"Invite code is inactive: {normalized}")
             raise QuotaExceededError(
-                f"Requested {rows} rows, but only {existing.remaining_rows} remaining."
+                f"Requested {validated_rows} rows, but only {existing.remaining_rows} remaining."
             )
 
     def create_project(self, project: ProjectMetadata) -> ProjectMetadata:
+        normalized_owner = validate_invite_code(project.owner_invite_code)
+        stored_project = project.model_copy(update={"owner_invite_code": normalized_owner})
         with self._lock:
             conn = self._get_connection()
-            with conn:
-                conn.execute(
-                    """
-                    INSERT INTO projects (
-                        project_id, title, owner_invite_code, current_stage,
-                        protocol_version, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        project.project_id,
-                        project.title,
-                        _normalize_code(project.owner_invite_code),
-                        project.current_stage,
-                        project.protocol_version,
-                        project.created_at.isoformat(),
-                        project.updated_at.isoformat(),
-                    ),
-                )
-        return project
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT INTO projects (
+                            project_id, title, owner_invite_code, current_stage,
+                            protocol_version, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            stored_project.project_id,
+                            stored_project.title,
+                            stored_project.owner_invite_code,
+                            stored_project.current_stage,
+                            stored_project.protocol_version,
+                            stored_project.created_at.isoformat(),
+                            stored_project.updated_at.isoformat(),
+                        ),
+                    )
+            except sqlite3.IntegrityError as exc:
+                raise ProjectAlreadyExistsError(
+                    f"Project already exists: {stored_project.project_id}"
+                ) from exc
+        return stored_project
 
     def get_project(self, project_id: str) -> ProjectMetadata | None:
         with self._lock:
@@ -234,9 +240,12 @@ class SQLiteStore(BaseStore):
         with self._lock:
             conn = self._get_connection()
             if owner_invite_code is not None:
+                normalized_owner = normalize_invite_code(owner_invite_code)
+                if normalized_owner is None:
+                    return []
                 rows = conn.execute(
                     "SELECT * FROM projects WHERE owner_invite_code = ? ORDER BY created_at DESC",
-                    (_normalize_code(owner_invite_code),),
+                    (normalized_owner,),
                 ).fetchall()
             else:
                 rows = conn.execute(

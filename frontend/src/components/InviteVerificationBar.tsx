@@ -169,6 +169,7 @@ export function InviteVerificationBar({
                   id="invite-code-input"
                   name="invite_code"
                   type="text"
+                  maxLength={64}
                   autoComplete="off"
                   placeholder="e.g., EUR-PILOT-2026"
                   value={inviteCode}

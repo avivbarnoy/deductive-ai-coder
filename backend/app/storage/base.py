@@ -1,13 +1,56 @@
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 
 from pydantic import BaseModel, Field, computed_field
 
+# Firestore-safe, URL-safe invite code: 3-64 ASCII chars starting with alphanumeric.
+# Blocks "/", ".", "..", "__.*__", spaces, and control characters.
+INVITE_CODE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$")
+
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def normalize_invite_code(code: str) -> str | None:
+    """Trim surrounding whitespace and validate invite-code format; return None if invalid."""
+    if not isinstance(code, str):
+        return None
+    # Reject non-whitespace ASCII control characters (including \x0b, \x0c, \x1c-\x1f).
+    if any((ord(ch) < 32 and ch not in ("\t", "\n", "\r")) or ord(ch) == 127 for ch in code):
+        return None
+    trimmed = code.strip(" \t\r\n")
+    if not trimmed or INVITE_CODE_PATTERN.fullmatch(trimmed) is None:
+        return None
+    return trimmed
+
+
+def validate_invite_code(code: str) -> str:
+    """Validate and normalize an invite code for creation; raise ValueError if invalid."""
+    normalized = normalize_invite_code(code)
+    if normalized is None:
+        raise ValueError(
+            "Invite code must be 3-64 characters, start with an ASCII letter or digit, "
+            "and contain only ASCII letters, digits, hyphens, or underscores."
+        )
+    return normalized
+
+
+def validate_row_quota(row_quota: int) -> int:
+    """Strictly enforce non-negative int (rejecting bools, floats, and negatives)."""
+    if isinstance(row_quota, bool) or not isinstance(row_quota, int) or row_quota < 0:
+        raise ValueError("row_quota must be a non-negative integer.")
+    return row_quota
+
+
+def validate_rows_to_consume(rows: int) -> int:
+    """Strictly enforce positive int (rejecting bools, floats, zero, and negatives)."""
+    if isinstance(rows, bool) or not isinstance(rows, int) or rows <= 0:
+        raise ValueError("rows to consume must be a positive integer.")
+    return rows
 
 
 class StorageError(Exception):
@@ -26,6 +69,10 @@ class InviteAlreadyExistsError(StorageError):
     """Raised when attempting to create a duplicate invite code."""
 
 
+class ProjectAlreadyExistsError(StorageError):
+    """Raised when attempting to create a project with an existing project_id."""
+
+
 class QuotaExceededError(StorageError):
     """Raised when requested row consumption exceeds an invite's remaining quota."""
 
@@ -33,7 +80,7 @@ class QuotaExceededError(StorageError):
 class InviteRecord(BaseModel):
     """Tester invite code and row quota record."""
 
-    code: str = Field(..., min_length=1, max_length=128)
+    code: str = Field(..., min_length=3, max_length=64)
     label: str = ""
     row_quota: int = Field(..., ge=0)
     rows_used: int = Field(default=0, ge=0)
@@ -52,7 +99,7 @@ class ProjectMetadata(BaseModel):
 
     project_id: str = Field(..., min_length=1, max_length=128)
     title: str = Field(..., min_length=1, max_length=256)
-    owner_invite_code: str = Field(..., min_length=1, max_length=128)
+    owner_invite_code: str = Field(..., min_length=3, max_length=64)
     current_stage: int = Field(default=0, ge=0, le=4)
     protocol_version: str | None = None
     created_at: datetime = Field(default_factory=utc_now)

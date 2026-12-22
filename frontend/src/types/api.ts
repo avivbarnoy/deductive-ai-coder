@@ -14,6 +14,12 @@ export interface VerifyInviteResponse {
   remaining_rows: number;
 }
 
+export interface ValidationErrorDetail {
+  loc?: Array<string | number>;
+  msg?: string;
+  type?: string;
+}
+
 export interface ApiErrorPayload {
-  detail?: string;
+  detail?: string | ValidationErrorDetail[];
 }
