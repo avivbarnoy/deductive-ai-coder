@@ -1,4 +1,9 @@
-import type { ApiErrorPayload, HealthStatus, VerifyInviteResponse } from "../types/api";
+import type {
+  ApiErrorPayload,
+  HealthStatus,
+  ValidationErrorDetail,
+  VerifyInviteResponse,
+} from "../types/api";
 
 export class ApiRequestError extends Error {
   readonly status: number;
@@ -10,6 +15,19 @@ export class ApiRequestError extends Error {
   }
 }
 
+function extractObjectDetailMessage(item: ValidationErrorDetail | null | undefined): string {
+  if (!item || typeof item !== "object") {
+    return "";
+  }
+  if (typeof item.msg === "string" && item.msg.trim().length > 0) {
+    return item.msg.trim();
+  }
+  if (typeof item.message === "string" && item.message.trim().length > 0) {
+    return item.message.trim();
+  }
+  return "";
+}
+
 export function formatApiErrorDetail(payload: ApiErrorPayload | null | undefined, fallback: string): string {
   const detail = payload?.detail;
   if (typeof detail === "string") {
@@ -19,10 +37,15 @@ export function formatApiErrorDetail(payload: ApiErrorPayload | null | undefined
 
   if (Array.isArray(detail)) {
     const messages = detail
-      .map((item) => (typeof item?.msg === "string" ? item.msg.trim() : ""))
+      .map((item) => extractObjectDetailMessage(item))
       .filter((msg, index, arr) => msg.length > 0 && arr.indexOf(msg) === index);
     if (messages.length > 0) {
       return messages.join("; ");
+    }
+  } else if (detail && typeof detail === "object") {
+    const message = extractObjectDetailMessage(detail);
+    if (message) {
+      return message;
     }
   }
 
@@ -56,7 +79,7 @@ export async function verifyInviteCode(inviteCode: string): Promise<VerifyInvite
   if (!response.ok) {
     const fallback =
       response.status === 422
-        ? "Please enter a valid invite code (1–64 characters)."
+        ? "Please enter a valid invite code (3–64 characters: letters, numbers, hyphens, or underscores)."
         : "Invite code verification failed.";
     let message = fallback;
     try {

@@ -36,7 +36,9 @@ export function InviteVerificationBar({
     event.preventDefault();
     const trimmed = inviteCode.trim();
     if (!trimmed) {
-      setErrorMessage("Please enter a tester invite code.");
+      setErrorMessage(
+        "Please enter a tester invite code (3–64 characters: letters, numbers, hyphens, or underscores)."
+      );
       return;
     }
 
@@ -171,12 +173,16 @@ export function InviteVerificationBar({
                   type="text"
                   maxLength={64}
                   autoComplete="off"
+                  aria-describedby="invite-code-hint"
                   placeholder="e.g., EUR-PILOT-2026"
                   value={inviteCode}
                   onChange={(event) => setInviteCode(event.target.value)}
                   disabled={isSubmitting}
                   className="mt-1.5 block w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 shadow-sm placeholder:text-slate-400 focus:border-indigo-700 focus:outline-none focus:ring-2 focus:ring-indigo-700/20 disabled:bg-slate-100"
                 />
+                <p id="invite-code-hint" className="mt-1.5 text-xs text-slate-500">
+                  Use 3–64 characters: letters, numbers, hyphens, or underscores.
+                </p>
               </div>
 
               {errorMessage && (

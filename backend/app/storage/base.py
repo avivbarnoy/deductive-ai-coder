@@ -65,7 +65,7 @@ class InviteInactiveError(StorageError):
     """Raised when an invite code exists but has been deactivated."""
 
 
-class InviteAlreadyExistsError(StorageError):
+class InviteAlreadyExistsError(StorageError, ValueError):
     """Raised when attempting to create a duplicate invite code."""
 
 

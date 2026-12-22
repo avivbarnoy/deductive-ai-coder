@@ -26,8 +26,16 @@ def _parse_datetime(value: Any) -> datetime:
     return datetime.fromisoformat(str(value))
 
 
-def _is_already_exists_error(exc: Exception) -> bool:
-    return "AlreadyExists" in type(exc).__name__ or "already exists" in str(exc).lower()
+def _is_conflict_error(exc: Exception) -> bool:
+    """Detect Firestore create conflicts via exception types (never error message substrings)."""
+    try:
+        from google.api_core.exceptions import Conflict
+    except ImportError:
+        Conflict = None  # type: ignore[assignment]
+
+    if Conflict is not None and isinstance(exc, Conflict):
+        return True
+    return any(cls.__name__ in {"Conflict", "AlreadyExists"} for cls in type(exc).__mro__)
 
 
 class FirestoreStore(BaseStore):
@@ -136,7 +144,7 @@ class FirestoreStore(BaseStore):
         try:
             doc_ref.create(payload)
         except Exception as exc:
-            if _is_already_exists_error(exc):
+            if _is_conflict_error(exc):
                 raise InviteAlreadyExistsError(f"Invite code already exists: {normalized}") from exc
             raise
         return record
@@ -219,7 +227,7 @@ class FirestoreStore(BaseStore):
         try:
             doc_ref.create(payload)
         except Exception as exc:
-            if _is_already_exists_error(exc):
+            if _is_conflict_error(exc):
                 raise ProjectAlreadyExistsError(
                     f"Project already exists: {stored_project.project_id}"
                 ) from exc

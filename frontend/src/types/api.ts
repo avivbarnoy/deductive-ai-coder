@@ -17,9 +17,10 @@ export interface VerifyInviteResponse {
 export interface ValidationErrorDetail {
   loc?: Array<string | number>;
   msg?: string;
+  message?: string;
   type?: string;
 }
 
 export interface ApiErrorPayload {
-  detail?: string | ValidationErrorDetail[];
+  detail?: string | ValidationErrorDetail | ValidationErrorDetail[];
 }

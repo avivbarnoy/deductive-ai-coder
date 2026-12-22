@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
@@ -8,6 +9,7 @@ from typing import Any
 import pytest
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.testclient import TestClient
+from google.api_core import exceptions as gcp_exceptions
 from google.cloud.firestore_v1.base_query import FieldFilter
 
 from app.core.config import Settings
@@ -37,8 +39,12 @@ UNSAFE_INVITE_CODES = [
 ]
 
 
-class FakeAlreadyExistsError(Exception):
-    """Test double matching Firestore AlreadyExists error naming."""
+class AlreadyExists(Exception):
+    """Lightweight test double matching Firestore AlreadyExists class name without google.api_core."""
+
+
+class Conflict(Exception):
+    """Lightweight test double matching Firestore Conflict class name without google.api_core."""
 
 
 class FakeDocumentSnapshot:
@@ -60,7 +66,7 @@ class FakeDocumentReference:
 
     def create(self, payload: dict[str, Any]) -> None:
         if self._doc_id in self._collection.docs:
-            raise FakeAlreadyExistsError(f"Document already exists: {self._doc_id}")
+            raise AlreadyExists(f"409 duplicate: {self._doc_id}")
         self._collection.docs[self._doc_id] = deepcopy(payload)
 
     def get(self, transaction: Any | None = None) -> FakeDocumentSnapshot:
@@ -540,6 +546,128 @@ def test_cors_origins_empty_in_production_disables_cors_middleware(
 
     prod_app = create_app(settings=prod_settings)
     assert not any(m.cls is CORSMiddleware for m in prod_app.user_middleware)
+
+    # Literal empty quotes also parse cleanly to []
+    monkeypatch.setenv("CORS_ORIGINS", '""')
+    quoted_double = Settings(_env_file=None, SQLITE_DB_PATH=str(tmp_path / "prod2.sqlite3"))
+    assert quoted_double.CORS_ORIGINS == []
+
+    monkeypatch.setenv("CORS_ORIGINS", "''")
+    quoted_single = Settings(_env_file=None, SQLITE_DB_PATH=str(tmp_path / "prod3.sqlite3"))
+    assert quoted_single.CORS_ORIGINS == []
+
+
+@pytest.mark.parametrize(
+    "conflict_exc",
+    [
+        gcp_exceptions.Conflict("409 duplicate"),
+        gcp_exceptions.AlreadyExists("409 duplicate"),
+        Conflict("409 duplicate"),
+        AlreadyExists("409 duplicate"),
+    ],
+)
+def test_firestore_create_project_and_invite_translate_typed_conflicts(
+    conflict_exc: Exception,
+) -> None:
+    class _RaisingDocRef:
+        def create(self, payload: dict[str, Any]) -> None:
+            _ = payload
+            raise conflict_exc
+
+    class _RaisingCollection:
+        def document(self, doc_id: str) -> _RaisingDocRef:
+            _ = doc_id
+            return _RaisingDocRef()
+
+    class _RaisingClient:
+        def collection(self, name: str) -> _RaisingCollection:
+            _ = name
+            return _RaisingCollection()
+
+    store = FirestoreStore(client=_RaisingClient())
+    project = ProjectMetadata(
+        project_id="dup-proj-409",
+        title="Duplicate Project",
+        owner_invite_code="PILOT-2026",
+    )
+
+    with pytest.raises(ProjectAlreadyExistsError):
+        store.create_project(project)
+
+    with pytest.raises(InviteAlreadyExistsError) as invite_exc_info:
+        store.create_invite(code="PILOT-2026", row_quota=50)
+    assert isinstance(invite_exc_info.value, ValueError)
+
+
+def test_firestore_conflict_detection_does_not_match_unrelated_message_substrings() -> None:
+    class _RuntimeErrorDocRef:
+        def create(self, payload: dict[str, Any]) -> None:
+            _ = payload
+            raise RuntimeError("transient error: already exists in cache")
+
+    class _RuntimeErrorCollection:
+        def document(self, doc_id: str) -> _RuntimeErrorDocRef:
+            _ = doc_id
+            return _RuntimeErrorDocRef()
+
+    class _RuntimeErrorClient:
+        def collection(self, name: str) -> _RuntimeErrorCollection:
+            _ = name
+            return _RuntimeErrorCollection()
+
+    store = FirestoreStore(client=_RuntimeErrorClient())
+    project = ProjectMetadata(
+        project_id="non-conflict-proj",
+        title="Non-conflict Error Test",
+        owner_invite_code="PILOT-2026",
+    )
+    with pytest.raises(RuntimeError):
+        store.create_project(project)
+
+
+def test_duplicate_invite_parity_sqlite_and_firestore(tmp_path: Path) -> None:
+    assert issubclass(InviteAlreadyExistsError, ValueError)
+
+    sqlite_store = SQLiteStore(db_path=tmp_path / "dup_invite.sqlite3")
+    sqlite_store.initialize()
+    try:
+        sqlite_store.create_invite(code="PARITY-01", row_quota=100)
+        with pytest.raises(InviteAlreadyExistsError) as sqlite_exc:
+            sqlite_store.create_invite(code="PARITY-01", row_quota=200)
+        assert isinstance(sqlite_exc.value, ValueError)
+    finally:
+        sqlite_store.close()
+
+    fs_store = FirestoreStore(client=FakeFirestoreClient())
+    fs_store.create_invite(code="PARITY-01", row_quota=100)
+    with pytest.raises(InviteAlreadyExistsError) as fs_exc:
+        fs_store.create_invite(code="PARITY-01", row_quota=200)
+    assert isinstance(fs_exc.value, ValueError)
+
+
+def test_backend_dependency_floors_consistent_across_manifests() -> None:
+    backend_dir = Path(__file__).resolve().parents[1]
+    requirements_lines = [
+        line.strip()
+        for line in (backend_dir / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    requirements_dev_lines = [
+        line.strip()
+        for line in (backend_dir / "requirements-dev.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    pyproject = tomllib.loads((backend_dir / "pyproject.toml").read_text(encoding="utf-8"))
+    project_deps = pyproject["project"]["dependencies"]
+    dev_deps = pyproject["project"]["optional-dependencies"]["dev"]
+
+    assert "pydantic-settings>=2.7.0,<3.0.0" in requirements_lines
+    assert "pydantic-settings>=2.7.0,<3.0.0" in project_deps
+    assert "fastapi>=0.168.4,<1.0.0" in requirements_lines
+    assert "fastapi>=0.168.4,<1.0.0" in project_deps
+    assert "httpx2>=2.0.0,<3.0.0" in requirements_dev_lines
+    assert "httpx2>=2.0.0,<3.0.0" in dev_deps
+    assert all(not dep.startswith("httpx>") and not dep.startswith("httpx=") for dep in dev_deps)
 
 
 def test_static_frontend_spa_fallback_api_404_and_path_traversal_containment(tmp_path: Path) -> None:

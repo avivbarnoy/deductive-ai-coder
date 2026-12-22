@@ -3,6 +3,19 @@ name = "deductive-ai-coder-backend"
 version = "0.2.0a1"
 description = "FastAPI backend for Deductive AI Coder v2"
 requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.168.4,<1.0.0",
+    "uvicorn[standard]>=0.30.0,<1.0.0",
+    "pydantic>=2.9.0,<3.0.0",
+    "pydantic-settings>=2.7.0,<3.0.0",
+    "google-cloud-firestore>=2.19.0,<3.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0,<9.0.0",
+    "httpx2>=2.0.0,<3.0.0",
+]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

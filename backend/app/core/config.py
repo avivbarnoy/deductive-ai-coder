@@ -68,14 +68,18 @@ class Settings(BaseSettings):
             return [str(item).strip() for item in value if str(item).strip()]
         if isinstance(value, str):
             raw = value.strip()
-            if not raw:
+            if not raw or raw in {'""', "''"}:
                 return []
             if raw.startswith("["):
                 parsed = json.loads(raw)
                 if not isinstance(parsed, list):
                     raise ValueError("CORS_ORIGINS JSON value must be a list of strings.")
                 return [str(item).strip() for item in parsed if str(item).strip()]
-            return [item.strip() for item in raw.split(",") if item.strip()]
+            return [
+                cleaned
+                for item in raw.split(",")
+                if (cleaned := item.strip().strip('"').strip("'").strip())
+            ]
         raise ValueError("CORS_ORIGINS must be a list of origin strings or JSON/comma-separated string.")
 
     @property
