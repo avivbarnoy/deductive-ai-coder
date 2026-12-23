@@ -1,25 +1,44 @@
-# Secrets
-.streamlit/secrets.toml
-.env
-.env.*
-
-# Python
-__pycache__/
-*.py[cod]
-.pytest_cache/
+# Python virtual environments and caches
 .venv/
 venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+build/
 
-# IDE / OS
-.vscode/
-.idea/
+# Frontend dependencies and build artifacts
+node_modules/
+dist/
+frontend/dist/
+.vite/
+*.tsbuildinfo
+
+# Environment variables and local secrets
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Local databases
+*.sqlite
+*.sqlite3
+*.sqlite*
+*.db
+/data/
+/backend/data/
+
+# Nested local research / manuscript workspaces
+academic-manuscript-agents/
+
+# OS & editor artifacts
 .DS_Store
 Thumbs.db
-
-# Local research data / outputs (adjust to your own workflow)
-data/
-outputs/
-*.sav
-*.xlsx
-*.xls
-*.csv
+.vscode/
+.idea/
