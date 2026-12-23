@@ -568,8 +568,8 @@ def test_text_extract_malformed_docx_xml_merged_table_cells_and_text_encodings(
     assert utf16_doc.text == "UTF-16 literature notes"
     assert "\ufeff" not in utf16_doc.text
 
-    junk_doc = extract_document_text("junk.txt", b"\x80\x81\x82\xff")
-    assert isinstance(junk_doc.text, str)
+    with pytest.raises(ValueError, match="File appears to be binary or unreadable text"):
+        extract_document_text("junk.txt", b"\x80\x81\x82\xff")
 
 
 def test_allocate_literature_budget_water_filling_fairness() -> None:

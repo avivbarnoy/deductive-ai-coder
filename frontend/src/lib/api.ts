@@ -1,10 +1,17 @@
 import type {
   ApiErrorPayload,
+  CoDesignRequest,
+  CoDesignResponse,
   CreateProjectRequest,
+  FreezeProtocolRequest,
+  FreezeProtocolResponse,
   HealthStatus,
   LiteratureExtractionResponse,
   ProjectListResponse,
   ProjectResponse,
+  ResolveProposalRequest,
+  SuggestLiteratureRequest,
+  SuggestLiteratureResponse,
   TabularInspectResponse,
   UpdateProjectRequest,
   ValidationErrorDetail,
@@ -230,4 +237,88 @@ export async function inspectTabularFile(
   }
 
   return (await response.json()) as TabularInspectResponse;
+}
+
+export async function suggestStage1Literature(
+  inviteCode: string,
+  payload: SuggestLiteratureRequest
+): Promise<SuggestLiteratureResponse> {
+  const response = await fetch("/api/stage1/suggest-literature", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "X-Invite-Code": inviteCode,
+    },
+    body: JSON.stringify(payload),
+  });
+
+  if (!response.ok) {
+    throw await parseErrorResponse(response, "Live literature search failed.");
+  }
+
+  return (await response.json()) as SuggestLiteratureResponse;
+}
+
+export async function runStage1CoDesign(
+  inviteCode: string,
+  payload: CoDesignRequest
+): Promise<CoDesignResponse> {
+  const response = await fetch("/api/stage1/codesign", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "X-Invite-Code": inviteCode,
+    },
+    body: JSON.stringify(payload),
+  });
+
+  if (!response.ok) {
+    throw await parseErrorResponse(response, "AI co-design turn failed.");
+  }
+
+  return (await response.json()) as CoDesignResponse;
+}
+
+export async function resolveStage1Proposal(
+  inviteCode: string,
+  payload: ResolveProposalRequest
+): Promise<ProjectResponse> {
+  const response = await fetch("/api/stage1/resolve-proposal", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "X-Invite-Code": inviteCode,
+    },
+    body: JSON.stringify(payload),
+  });
+
+  if (!response.ok) {
+    throw await parseErrorResponse(response, "Could not resolve codebook proposal.");
+  }
+
+  return (await response.json()) as ProjectResponse;
+}
+
+export async function freezeStage1Protocol(
+  inviteCode: string,
+  payload: FreezeProtocolRequest
+): Promise<FreezeProtocolResponse> {
+  const response = await fetch("/api/stage1/freeze", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "X-Invite-Code": inviteCode,
+    },
+    body: JSON.stringify(payload),
+  });
+
+  if (!response.ok) {
+    throw await parseErrorResponse(response, "Could not freeze protocol version.");
+  }
+
+  return (await response.json()) as FreezeProtocolResponse;
 }

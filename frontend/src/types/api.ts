@@ -93,6 +93,79 @@ export interface ProtocolVersion {
   note: string;
   snapshot: ProtocolSnapshot;
   snapshot_hash: string;
+  prompt_template_hash: string;
+}
+
+export interface LiteratureSourceRecord {
+  source_id?: string;
+  filename: string;
+  sha256_hash: string;
+  original_chars: number;
+  included_chars: number;
+  was_truncated: boolean;
+  tables_extracted: number;
+  approved_for_codesign: boolean;
+  approved_at_utc: string | null;
+}
+
+export interface CoDesignOption {
+  option_id: string;
+  label: string;
+  description: string;
+  is_recommended: boolean;
+}
+
+export interface CoDesignQuestionCard {
+  question_id: string;
+  prompt: string;
+  options: CoDesignOption[];
+  allow_custom_text: boolean;
+}
+
+export interface ProposedProtocolPatch {
+  general_instructions: string;
+  coding_mode: CodingMode;
+  allow_hierarchy: boolean;
+  allow_empty_multicode: boolean;
+  codes: CodeDefinition[];
+  change_rationale: string;
+}
+
+export type ProposalResolution =
+  | "not_applicable"
+  | "pending"
+  | "accepted"
+  | "partially_accepted"
+  | "discarded";
+
+export interface Stage1TranscriptTurn {
+  turn_index: number;
+  timestamp_utc: string;
+  researcher_selected_options: Record<string, string>;
+  researcher_note: string;
+  approved_source_hashes_used: string[];
+  assistant_summary: string;
+  clarifying_questions: CoDesignQuestionCard[];
+  proposed_patch: ProposedProtocolPatch | null;
+  proposal_resolution: ProposalResolution;
+  resolved_at_utc: string | null;
+  model_name: string;
+  prompt_template_hash: string;
+}
+
+export interface LiteratureSearchSuggestionRecord {
+  timestamp_utc: string;
+  query_description: string;
+  model_name: string;
+  suggestions_returned_count: number;
+}
+
+export interface ReadinessAdvisory {
+  advisory_id: string;
+  severity: "info" | "warning";
+  title: string;
+  message: string;
+  citation: string;
 }
 
 export interface ProjectResponse {
@@ -107,7 +180,12 @@ export interface ProjectResponse {
   active_version_id: string | null;
   versions: ProtocolVersion[];
   decision_log: DecisionLogEntry[];
+  literature_sources: LiteratureSourceRecord[];
+  stage1_transcript: Stage1TranscriptTurn[];
+  stage1_search_log: LiteratureSearchSuggestionRecord[];
+  stage1_ai_calls_used: number;
   cognitive_load_warning: string | null;
+  readiness_advisories: ReadinessAdvisory[];
 }
 
 export interface ProjectListResponse {
@@ -129,16 +207,87 @@ export interface UpdateProjectRequest {
   draft_snapshot?: ProtocolSnapshot;
   draft_dirty?: boolean;
   decision_log?: DecisionLogEntry[];
+  literature_sources?: LiteratureSourceRecord[];
   freeze_note?: string | null;
 }
 
 export interface BudgetedDoc {
   filename: string;
+  sha256_hash: string;
   original_chars: number;
   included_chars: number;
   was_truncated: boolean;
   tables_extracted: number;
   included_text: string;
+}
+
+export interface LiteratureSuggestionItem {
+  apa_citation: string;
+  title: string;
+  url: string;
+  relevance_note: string;
+}
+
+export interface GroundingAttribution {
+  title: string;
+  uri: string;
+  domain: string;
+}
+
+export interface SuggestLiteratureRequest {
+  project_id: string;
+  research_topic: string;
+  study_context?: string;
+  unit_of_analysis?: string;
+}
+
+export interface SuggestLiteratureResponse {
+  suggestions: LiteratureSuggestionItem[];
+  search_queries: string[];
+  grounding_attributions: GroundingAttribution[];
+  model_name: string;
+  stage1_ai_calls_used: number;
+  max_stage1_ai_calls: number;
+  project: ProjectResponse;
+}
+
+export interface ApprovedLiteratureInput {
+  sha256_hash: string;
+  filename: string;
+  included_text: string;
+}
+
+export interface CoDesignRequest {
+  project_id: string;
+  researcher_selected_options: Record<string, string>;
+  researcher_note?: string;
+  approved_sources: ApprovedLiteratureInput[];
+}
+
+export interface CoDesignResponse {
+  turn: Stage1TranscriptTurn;
+  stage1_ai_calls_used: number;
+  max_stage1_ai_calls: number;
+  project: ProjectResponse;
+}
+
+export interface ResolveProposalRequest {
+  project_id: string;
+  turn_index: number;
+  action: "accept_all" | "accept_selected" | "discard";
+  selected_code_ids?: string[];
+  accept_protocol_settings?: boolean;
+  rationale?: string;
+}
+
+export interface FreezeProtocolRequest {
+  project_id: string;
+  note?: string;
+}
+
+export interface FreezeProtocolResponse {
+  version: ProtocolVersion;
+  project: ProjectResponse;
 }
 
 export interface LiteratureExtractionResponse {

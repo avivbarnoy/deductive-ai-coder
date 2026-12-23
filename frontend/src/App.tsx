@@ -91,7 +91,9 @@ export function App() {
             activeInviteCode={activeInviteCode}
             project={activeProject}
             strippedPayload={strippedPayload}
+            onProjectUpdated={setActiveProject}
             onReturnToStage0={() => setActiveStageIndex(0)}
+            onAdvanceToStage2={() => setActiveStageIndex(2)}
           />
         ) : (
           <StagePlaceholderCards

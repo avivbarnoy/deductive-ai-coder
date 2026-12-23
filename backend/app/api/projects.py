@@ -9,12 +9,17 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.api.auth import require_active_invite
 from app.core.models import (
     DecisionLogEntry,
+    LiteratureSearchSuggestionRecord,
+    LiteratureSourceRecord,
     ProtocolSnapshot,
     ProtocolVersion,
+    ReadinessAdvisory,
     ResearchProject,
     Stage0Intake,
+    Stage1TranscriptTurn,
     utc_now,
 )
+from app.services.prompts import coding_prompt_template_hash
 from app.storage.base import (
     BaseStore,
     InviteRecord,
@@ -50,6 +55,7 @@ class UpdateProjectRequest(BaseModel):
     draft_snapshot: ProtocolSnapshot | None = None
     draft_dirty: bool | None = None
     decision_log: list[DecisionLogEntry] | None = None
+    literature_sources: list[LiteratureSourceRecord] | None = None
     freeze_note: str | None = None
 
 
@@ -67,14 +73,19 @@ class ProjectResponse(BaseModel):
     active_version_id: str | None = None
     versions: list[ProtocolVersion] = Field(default_factory=list)
     decision_log: list[DecisionLogEntry] = Field(default_factory=list)
+    literature_sources: list[LiteratureSourceRecord] = Field(default_factory=list)
+    stage1_transcript: list[Stage1TranscriptTurn] = Field(default_factory=list)
+    stage1_search_log: list[LiteratureSearchSuggestionRecord] = Field(default_factory=list)
+    stage1_ai_calls_used: int = 0
     cognitive_load_warning: str | None = None
+    readiness_advisories: list[ReadinessAdvisory] = Field(default_factory=list)
 
 
 class ProjectListResponse(BaseModel):
     projects: list[ProjectResponse]
 
 
-def _hydrate_project(meta: ProjectMetadata) -> ResearchProject:
+def hydrate_project(meta: ProjectMetadata) -> ResearchProject:
     """Reconstruct a validated ResearchProject from stored ProjectMetadata."""
     if meta.project_data is not None:
         return ResearchProject.model_validate(meta.project_data)
@@ -86,7 +97,7 @@ def _hydrate_project(meta: ProjectMetadata) -> ResearchProject:
     )
 
 
-def _to_project_response(meta: ProjectMetadata, project: ResearchProject) -> ProjectResponse:
+def to_project_response(meta: ProjectMetadata, project: ResearchProject) -> ProjectResponse:
     return ProjectResponse(
         project_id=project.project_id,
         title=project.draft_snapshot.project_name or meta.title,
@@ -99,8 +110,69 @@ def _to_project_response(meta: ProjectMetadata, project: ResearchProject) -> Pro
         active_version_id=project.active_version_id,
         versions=project.versions,
         decision_log=project.decision_log,
+        literature_sources=project.literature_sources,
+        stage1_transcript=project.stage1_transcript,
+        stage1_search_log=project.stage1_search_log,
+        stage1_ai_calls_used=project.stage1_ai_calls_used,
         cognitive_load_warning=project.draft_snapshot.cognitive_load_warning,
+        readiness_advisories=project.readiness_advisories(),
     )
+
+
+def load_owned_project(
+    store: BaseStore,
+    project_id: str,
+    owner_invite_code: str,
+) -> tuple[ProjectMetadata, ResearchProject]:
+    """Load an owner-verified project or raise HTTP 404."""
+    meta = store.get_project(project_id, owner_invite_code=owner_invite_code)
+    if meta is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Project not found.",
+        )
+    return meta, hydrate_project(meta)
+
+
+def persist_owned_project(
+    store: BaseStore,
+    existing_meta: ProjectMetadata,
+    project: ResearchProject,
+    owner_invite_code: str,
+    *,
+    current_stage: int | None = None,
+) -> tuple[ProjectMetadata, ResearchProject]:
+    """Persist an updated ResearchProject with server-side draft_dirty recomputation."""
+    active_version = project.get_active_version()
+    if active_version is not None:
+        server_dirty = project.draft_snapshot.snapshot_hash() != active_version.snapshot_hash
+        project = project.model_copy(update={"draft_dirty": server_dirty})
+
+    new_stage = current_stage if current_stage is not None else existing_meta.current_stage
+    title = (project.draft_snapshot.project_name or existing_meta.title or "Untitled coding project")[:256]
+
+    updated_meta = ProjectMetadata(
+        project_id=existing_meta.project_id,
+        title=title,
+        owner_invite_code=owner_invite_code,
+        current_stage=new_stage,
+        protocol_version=project.active_version_id,
+        created_at=existing_meta.created_at,
+        updated_at=project.updated_at_utc,
+        project_data=project.model_dump(mode="json"),
+    )
+    try:
+        stored = store.update_project(updated_meta, owner_invite_code=owner_invite_code)
+    except (ProjectNotFoundError, ProjectAccessDeniedError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Project not found.",
+        ) from exc
+    return stored, project
+
+
+_hydrate_project = hydrate_project
+_to_project_response = to_project_response
 
 
 @router.post("", response_model=ProjectResponse, status_code=status.HTTP_201_CREATED)
@@ -215,6 +287,17 @@ def update_project(
         updates["draft_dirty"] = payload.draft_dirty
     if payload.decision_log is not None:
         updates["decision_log"] = payload.decision_log
+    if payload.literature_sources is not None:
+        now_ts = utc_now()
+        normalized_sources: list[LiteratureSourceRecord] = []
+        for src in payload.literature_sources:
+            if src.approved_for_codesign and src.approved_at_utc is None:
+                normalized_sources.append(src.model_copy(update={"approved_at_utc": now_ts}))
+            elif not src.approved_for_codesign:
+                normalized_sources.append(src.model_copy(update={"approved_at_utc": None}))
+            else:
+                normalized_sources.append(src)
+        updates["literature_sources"] = normalized_sources
 
     now = utc_now()
     updates["updated_at_utc"] = now
@@ -229,7 +312,10 @@ def update_project(
 
     if payload.freeze_note is not None:
         try:
-            project.freeze_current_draft(note=payload.freeze_note)
+            project.freeze_current_draft(
+                note=payload.freeze_note,
+                prompt_template_hash=coding_prompt_template_hash(),
+            )
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from io import BytesIO
 from pathlib import Path
 
@@ -8,7 +9,7 @@ from docx.oxml.table import CT_Tbl
 from docx.oxml.text.paragraph import CT_P
 from docx.table import Table
 from docx.text.paragraph import Paragraph
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from pypdf import PdfReader
 
 MAX_LITERATURE_FILE_BYTES = 15 * 1024 * 1024  # 15 MB
@@ -20,16 +21,29 @@ class ExtractedDoc(BaseModel):
     """In-memory text extracted from a single literature file."""
 
     filename: str
+    sha256_hash: str = ""
     text: str
     original_chars: int = Field(..., ge=0)
     tables_extracted: int = Field(default=0, ge=0)
     file_format: str
+
+    @model_validator(mode="after")
+    def _ensure_sha256_hash(self) -> ExtractedDoc:
+        if not self.sha256_hash:
+            self.sha256_hash = hashlib.sha256(self.text.encode("utf-8")).hexdigest()
+        else:
+            normalized = self.sha256_hash.strip().lower()
+            if len(normalized) != 64 or any(ch not in "0123456789abcdef" for ch in normalized):
+                raise ValueError("sha256_hash must be a 64-character lowercase hex digest.")
+            self.sha256_hash = normalized
+        return self
 
 
 class BudgetedDoc(BaseModel):
     """Per-document result after fair multi-file character budget allocation."""
 
     filename: str
+    sha256_hash: str = Field(..., pattern=r"^[a-f0-9]{64}$")
     original_chars: int = Field(..., ge=0)
     included_chars: int = Field(..., ge=0)
     was_truncated: bool
@@ -109,33 +123,53 @@ def _extract_pdf_text(content: bytes) -> str:
 
 
 def _decode_plain_text(content: bytes) -> str:
-    """Decode plain text/markdown with UTF-8 BOM stripping, UTF-16 support, and safe fallback."""
-    try:
-        decoded = content.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        decoded = None
-        if content.startswith((b"\xff\xfe", b"\xfe\xff")):
-            try:
-                decoded = content.decode("utf-16")
-            except UnicodeDecodeError:
-                decoded = None
-        elif len(content) >= 2 and len(content) % 2 == 0:
-            even_nuls = content[0::2].count(0)
-            odd_nuls = content[1::2].count(0)
-            pair_count = len(content) // 2
-            if odd_nuls > pair_count * 0.25 and even_nuls == 0:
-                try:
-                    decoded = content.decode("utf-16-le")
-                except UnicodeDecodeError:
-                    decoded = None
-            elif even_nuls > pair_count * 0.25 and odd_nuls == 0:
-                try:
-                    decoded = content.decode("utf-16-be")
-                except UnicodeDecodeError:
-                    decoded = None
+    """Decode plain text/markdown with UTF-16 BOM/BOM-less detection and binary junk rejection."""
+    binary_error = "File appears to be binary or unreadable text"
+    if not content:
+        return ""
 
-        if decoded is None:
+    decoded: str | None = None
+    is_utf16 = False
+
+    # 1. Detect UTF-16 BOMs first (before UTF-8) — excluding UTF-32 LE BOM (\xff\xfe\x00\x00)
+    if content.startswith((b"\xff\xfe", b"\xfe\xff")) and not content.startswith(b"\xff\xfe\x00\x00"):
+        is_utf16 = True
+        try:
+            decoded = content.decode("utf-16")
+        except UnicodeDecodeError as exc:
+            raise ValueError(binary_error) from exc
+    elif len(content) >= 4 and len(content) % 2 == 0:
+        # 2. Detect BOM-less UTF-16 by even/odd NUL byte ratios (>30% on one parity, <5% on opposite)
+        pair_count = len(content) // 2
+        even_null_ratio = content[0::2].count(0) / pair_count
+        odd_null_ratio = content[1::2].count(0) / pair_count
+        if odd_null_ratio > 0.30 and even_null_ratio < 0.05:
+            is_utf16 = True
+            try:
+                decoded = content.decode("utf-16-le")
+            except UnicodeDecodeError as exc:
+                raise ValueError(binary_error) from exc
+        elif even_null_ratio > 0.30 and odd_null_ratio < 0.05:
+            is_utf16 = True
+            try:
+                decoded = content.decode("utf-16-be")
+            except UnicodeDecodeError as exc:
+                raise ValueError(binary_error) from exc
+
+    if not is_utf16:
+        # Reject non-UTF-16 files containing raw NUL bytes immediately.
+        if b"\x00" in content:
+            raise ValueError(binary_error)
+        try:
+            decoded = content.decode("utf-8-sig")
+        except UnicodeDecodeError:
             decoded = content.decode("utf-8-sig", errors="replace")
+
+    assert decoded is not None
+    if "\x00" in decoded:
+        raise ValueError(binary_error)
+    if decoded and (decoded.count("\ufffd") / len(decoded)) > 0.05:
+        raise ValueError(binary_error)
 
     return decoded.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip()
 
@@ -157,6 +191,7 @@ def extract_document_text(filename: str, content: bytes) -> ExtractedDoc:
             f"File '{safe_name}' exceeds the 15 MB maximum literature file size limit."
         )
 
+    sha256_hash = hashlib.sha256(content).hexdigest()
     tables_extracted = 0
     if suffix in {".txt", ".md"}:
         extracted_text = _decode_plain_text(content)
@@ -169,6 +204,7 @@ def extract_document_text(filename: str, content: bytes) -> ExtractedDoc:
 
     return ExtractedDoc(
         filename=safe_name,
+        sha256_hash=sha256_hash,
         text=extracted_text,
         original_chars=len(extracted_text),
         tables_extracted=tables_extracted,
@@ -221,6 +257,7 @@ def allocate_literature_budget(
         results.append(
             BudgetedDoc(
                 filename=doc.filename,
+                sha256_hash=doc.sha256_hash,
                 original_chars=doc.original_chars,
                 included_chars=included_chars,
                 was_truncated=included_chars < doc.original_chars,

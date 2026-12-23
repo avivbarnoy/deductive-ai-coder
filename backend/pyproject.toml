@@ -1,6 +1,6 @@
 [project]
 name = "deductive-ai-coder-backend"
-version = "0.2.0a2"
+version = "0.2.0b1"
 description = "FastAPI backend for Deductive AI Coder v2"
 requires-python = ">=3.11"
 dependencies = [
@@ -15,6 +15,7 @@ dependencies = [
     "pandas>=2.2.0,<4.0.0",
     "openpyxl>=3.1.5,<4.0.0",
     "pyreadstat>=1.2.7,<2.0.0",
+    "google-genai>=1.10.0,<2.0.0",
 ]
 
 [project.optional-dependencies]

@@ -20,9 +20,32 @@ CodesignMode = Literal["researcher_led", "hybrid_literature", "ai_assisted"]
 PiiHandlingMode = Literal["no_pii_direct_upload", "pii_local_strip", "defer_to_stage2"]
 WorkflowStageId = Literal["stage0", "stage1", "stage2", "stage3", "stage4"]
 
+ProposalResolution = Literal[
+    "not_applicable",
+    "pending",
+    "accepted",
+    "partially_accepted",
+    "discarded",
+]
+
 PROJECT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+SHA256_HEX_PATTERN = re.compile(r"^[a-f0-9]{64}$")
 FORBIDDEN_CODE_ID_CHARS = frozenset({",", ";", "\n", "\r"})
 COGNITIVE_LOAD_THRESHOLD = 35
+RESIDUAL_CODE_KEYWORDS = (
+    "other",
+    "residual",
+    "misc",
+    "miscellaneous",
+    "none",
+    "neither",
+    "unclear",
+    "unclassifiable",
+    "not applicable",
+    "no theme",
+    "no frame",
+    "n/a",
+)
 
 
 def utc_now() -> datetime:
@@ -359,6 +382,206 @@ class DecisionLogEntry(BaseModel):
         return str(value).strip()
 
 
+class LiteratureSourceRecord(BaseModel):
+    """Privacy-safe metadata ONLY for an uploaded literature file (never raw article text)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_id: str = Field(default_factory=lambda: f"src_{uuid4().hex[:10]}")
+    filename: str = Field(..., min_length=1, max_length=256)
+    sha256_hash: str = Field(..., min_length=64, max_length=64)
+    original_chars: int = Field(..., ge=0)
+    included_chars: int = Field(..., ge=0)
+    was_truncated: bool = False
+    tables_extracted: int = Field(default=0, ge=0)
+    approved_for_codesign: bool = False
+    approved_at_utc: datetime | None = None
+
+    @field_validator("source_id", "filename", mode="before")
+    @classmethod
+    def _strip_required_strings(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError("Field must be a string.")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Field cannot be blank.")
+        return cleaned
+
+    @field_validator("sha256_hash", mode="before")
+    @classmethod
+    def _normalize_sha256(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError("sha256_hash must be a 64-character hex string.")
+        normalized = value.strip().lower()
+        if SHA256_HEX_PATTERN.fullmatch(normalized) is None:
+            raise ValueError("sha256_hash must be a 64-character lowercase hexadecimal SHA-256 digest.")
+        return normalized
+
+
+class CoDesignOption(BaseModel):
+    """One closed-ended option presented inside a Stage 1 CoDesignQuestionCard."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    option_id: str = Field(..., min_length=1, max_length=64)
+    label: str = Field(..., min_length=1, max_length=240)
+    description: str = ""
+    is_recommended: bool = False
+
+    @field_validator("option_id", "label", mode="before")
+    @classmethod
+    def _strip_required(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError("Field must be a string.")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Field cannot be blank.")
+        return cleaned
+
+    @field_validator("description", mode="before")
+    @classmethod
+    def _strip_description(cls, value: object) -> str:
+        if value is None:
+            return ""
+        return str(value).strip()
+
+
+class CoDesignQuestionCard(BaseModel):
+    """Closed-ended co-design question card with 2..5 options and at most one recommended default."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    question_id: str = Field(..., min_length=1, max_length=64)
+    prompt: str = Field(..., min_length=1, max_length=600)
+    options: list[CoDesignOption] = Field(..., min_length=2, max_length=5)
+    allow_custom_text: bool = True
+
+    @field_validator("question_id", "prompt", mode="before")
+    @classmethod
+    def _strip_required(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError("Field must be a string.")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Field cannot be blank.")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_options(self) -> CoDesignQuestionCard:
+        recommended_count = sum(1 for opt in self.options if opt.is_recommended)
+        if recommended_count > 1:
+            raise ValueError("CoDesignQuestionCard can have at most one recommended option.")
+        seen_ids: set[str] = set()
+        for opt in self.options:
+            if opt.option_id in seen_ids:
+                raise ValueError(f"Duplicate option_id '{opt.option_id}' in CoDesignQuestionCard.")
+            seen_ids.add(opt.option_id)
+        return self
+
+
+class ProposedProtocolPatch(BaseModel):
+    """Structured AI codebook proposal awaiting explicit researcher diff review."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    general_instructions: str = ""
+    coding_mode: CodingMode = "single"
+    allow_hierarchy: bool = False
+    allow_empty_multicode: bool = True
+    codes: list[CodeDefinition] = Field(default_factory=list)
+    change_rationale: str = ""
+
+    @field_validator("general_instructions", "change_rationale", mode="before")
+    @classmethod
+    def _strip_text(cls, value: object) -> str:
+        if value is None:
+            return ""
+        return str(value).strip()
+
+    @model_validator(mode="after")
+    def _validate_against_protocol_rules(self) -> ProposedProtocolPatch:
+        if self.coding_mode == "single":
+            self.allow_empty_multicode = False
+        # Validate code list, hierarchy, and cycle constraints using ProtocolSnapshot rules.
+        ProtocolSnapshot(
+            general_instructions=self.general_instructions,
+            coding_mode=self.coding_mode,
+            allow_hierarchy=self.allow_hierarchy,
+            allow_empty_multicode=self.allow_empty_multicode,
+            codes=self.codes,
+        )
+        return self
+
+
+class Stage1TranscriptTurn(BaseModel):
+    """Immutable timestamped record of one Stage 1 AI co-design interaction turn."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    turn_index: int = Field(..., ge=1)
+    timestamp_utc: datetime = Field(default_factory=utc_now)
+    researcher_selected_options: dict[str, str] = Field(default_factory=dict)
+    researcher_note: str = ""
+    approved_source_hashes_used: list[str] = Field(default_factory=list)
+    assistant_summary: str = Field(..., min_length=1)
+    clarifying_questions: list[CoDesignQuestionCard] = Field(default_factory=list)
+    proposed_patch: ProposedProtocolPatch | None = None
+    proposal_resolution: ProposalResolution = "not_applicable"
+    resolved_at_utc: datetime | None = None
+    model_name: str = ""
+    prompt_template_hash: str = ""
+
+    @field_validator("researcher_note", "model_name", "prompt_template_hash", mode="before")
+    @classmethod
+    def _strip_optional(cls, value: object) -> str:
+        if value is None:
+            return ""
+        return str(value).strip()
+
+    @field_validator("assistant_summary", mode="before")
+    @classmethod
+    def _strip_summary(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError("assistant_summary must be a string.")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("assistant_summary cannot be blank.")
+        return cleaned
+
+
+class LiteratureSearchSuggestionRecord(BaseModel):
+    """Audit log entry for a Compartment A live Google Search discovery query."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timestamp_utc: datetime = Field(default_factory=utc_now)
+    query_description: str = Field(..., min_length=1, max_length=500)
+    model_name: str = ""
+    suggestions_returned_count: int = Field(default=0, ge=0)
+
+    @field_validator("query_description", mode="before")
+    @classmethod
+    def _strip_query(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError("query_description must be a string.")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("query_description cannot be blank.")
+        return cleaned
+
+
+class ReadinessAdvisory(BaseModel):
+    """Non-blocking plain-English methodological readiness advisory for Stage 1."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    advisory_id: str
+    severity: Literal["info", "warning"] = "warning"
+    title: str
+    message: str
+    citation: str = ""
+
+
 class ProtocolVersion(BaseModel):
     """Frozen, cryptographically hashed protocol version."""
 
@@ -369,6 +592,7 @@ class ProtocolVersion(BaseModel):
     note: str = ""
     snapshot: ProtocolSnapshot
     snapshot_hash: str = ""
+    prompt_template_hash: str = ""
 
     @field_validator("version_id", mode="before")
     @classmethod
@@ -380,7 +604,7 @@ class ProtocolVersion(BaseModel):
             raise ValueError("version_id cannot be blank.")
         return cleaned
 
-    @field_validator("note", mode="before")
+    @field_validator("note", "prompt_template_hash", mode="before")
     @classmethod
     def _strip_note(cls, value: object) -> str:
         if value is None:
@@ -411,6 +635,10 @@ class ResearchProject(BaseModel):
     active_version_id: str | None = None
     versions: list[ProtocolVersion] = Field(default_factory=list)
     decision_log: list[DecisionLogEntry] = Field(default_factory=list)
+    literature_sources: list[LiteratureSourceRecord] = Field(default_factory=list)
+    stage1_transcript: list[Stage1TranscriptTurn] = Field(default_factory=list)
+    stage1_search_log: list[LiteratureSearchSuggestionRecord] = Field(default_factory=list)
+    stage1_ai_calls_used: int = Field(default=0, ge=0)
 
     @field_validator("project_id", mode="before")
     @classmethod
@@ -438,7 +666,98 @@ class ResearchProject(BaseModel):
             self.draft_dirty = self.draft_snapshot.snapshot_hash() != active_version.snapshot_hash
         return self
 
-    def freeze_current_draft(self, note: str = "") -> ProtocolVersion:
+    def readiness_advisories(self) -> list[ReadinessAdvisory]:
+        """Return non-blocking plain-English methodological readiness advisories for Stage 1."""
+        advisories: list[ReadinessAdvisory] = []
+        assignable = self.draft_snapshot.assignable_codes
+
+        # 1. Assignable codes missing operational definition or missing both include/exclude rules
+        missing_def_ids = [code.code_id for code in assignable if not code.definition.strip()]
+        missing_rules_ids = [
+            code.code_id
+            for code in assignable
+            if not code.include_when.strip() and not code.exclude_when.strip()
+        ]
+        if missing_def_ids or missing_rules_ids:
+            parts: list[str] = []
+            if missing_def_ids:
+                parts.append(
+                    f"Missing operational definitions on: {', '.join(missing_def_ids[:8])}"
+                    + (f" (+{len(missing_def_ids) - 8} more)" if len(missing_def_ids) > 8 else "")
+                )
+            if missing_rules_ids:
+                parts.append(
+                    "Missing both inclusion and exclusion criteria on: "
+                    f"{', '.join(missing_rules_ids[:8])}"
+                    + (
+                        f" (+{len(missing_rules_ids) - 8} more)"
+                        if len(missing_rules_ids) > 8
+                        else ""
+                    )
+                )
+            advisories.append(
+                ReadinessAdvisory(
+                    advisory_id="incomplete_code_definitions",
+                    severity="warning",
+                    title="Strengthen operational definitions and decision boundaries",
+                    message=(
+                        " ".join(parts)
+                        + ". Clear operational definitions and explicit include/exclude rules reduce "
+                        "coder ambiguity before calibration (Riffe et al., 2024; O'Connor & Joffe, 2020)."
+                    ),
+                    citation="Riffe et al., 2024; O'Connor & Joffe, 2020",
+                )
+            )
+
+        # 2. Single-code exhaustiveness check (residual / 'Other' category)
+        if self.draft_snapshot.coding_mode == "single" and assignable:
+            has_residual = False
+            for code in assignable:
+                combined = f"{code.code_id} {code.name} {code.definition}".lower()
+                if any(
+                    re.search(rf"\b{re.escape(keyword)}\b", combined)
+                    if keyword.isalpha()
+                    else keyword in combined
+                    for keyword in RESIDUAL_CODE_KEYWORDS
+                ):
+                    has_residual = True
+                    break
+            if not has_residual:
+                advisories.append(
+                    ReadinessAdvisory(
+                        advisory_id="single_mode_exhaustiveness",
+                        severity="info",
+                        title="Check exhaustiveness in single-code mode",
+                        message=(
+                            "No residual or 'Other / Not applicable' category was detected in your "
+                            "single-code scheme. In mutually exclusive coding, adding a residual "
+                            "fallback category prevents coders from forcing ambiguous units into "
+                            "ill-fitting categories (Riffe et al., 2024)."
+                        ),
+                        citation="Riffe et al., 2024",
+                    )
+                )
+
+        # 3. Cognitive load warning above 35 assignable codes
+        cog_warning = self.draft_snapshot.cognitive_load_warning
+        if cog_warning is not None:
+            advisories.append(
+                ReadinessAdvisory(
+                    advisory_id="cognitive_load_warning",
+                    severity="warning",
+                    title="High codebook complexity (> 35 assignable codes)",
+                    message=cog_warning,
+                    citation="O'Connor & Joffe, 2020",
+                )
+            )
+
+        return advisories
+
+    def freeze_current_draft(
+        self,
+        note: str = "",
+        prompt_template_hash: str = "",
+    ) -> ProtocolVersion:
         """Freeze the current working draft into an immutable hashed ProtocolVersion."""
         self.draft_snapshot.validate_for_freeze()
         candidate_hash = self.draft_snapshot.snapshot_hash()
@@ -461,6 +780,7 @@ class ResearchProject(BaseModel):
             note=note.strip(),
             snapshot=snapshot_copy,
             snapshot_hash=candidate_hash,
+            prompt_template_hash=prompt_template_hash.strip(),
         )
         self.versions.append(version)
         self.active_version_id = version.version_id

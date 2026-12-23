@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -13,6 +13,7 @@ from app.api.auth import router as auth_router
 from app.api.files import router as files_router
 from app.api.health import router as health_router
 from app.api.projects import router as projects_router
+from app.api.stage1 import router as stage1_router
 from app.core.config import Settings, get_settings
 from app.storage import BaseStore, InviteAlreadyExistsError, create_store, validate_invite_code
 
@@ -44,6 +45,7 @@ def _mount_frontend(app: FastAPI, frontend_dist: Path) -> None:
 def create_app(
     settings: Settings | None = None,
     store: BaseStore | None = None,
+    gemini_service: Any | None = None,
 ) -> FastAPI:
     resolved_settings = settings or get_settings()
     resolved_store = store or create_store(resolved_settings)
@@ -75,6 +77,8 @@ def create_app(
     )
     app.state.settings = resolved_settings
     app.state.store = resolved_store
+    if gemini_service is not None:
+        app.state.gemini_service = gemini_service
 
     if resolved_settings.CORS_ORIGINS:
         app.add_middleware(
@@ -89,6 +93,7 @@ def create_app(
     app.include_router(auth_router)
     app.include_router(projects_router)
     app.include_router(files_router)
+    app.include_router(stage1_router)
 
     _mount_frontend(app, resolved_settings.resolve_frontend_dist_dir())
 

@@ -19,12 +19,17 @@ class Settings(BaseSettings):
         case_sensitive=True,
     )
 
-    APP_VERSION: str = "0.2.0-alpha.2"
+    APP_VERSION: str = "0.2.0-beta.1"
     GIT_COMMIT_SHA: str = "dev"
 
     # Strictly server-side secret; never exposed by any API endpoint.
     GEMINI_API_KEY: SecretStr | None = None
     GEMINI_DEFAULT_MODEL: str = "gemini-3.8-flash"
+    GEMINI_CODESIGN_MODEL: str = "gemini-3.8-flash"
+    GEMINI_SECONDARY_MODEL: str = "gemini-3.8-pro"
+    GEMINI_CODING_TEMPERATURE: float = Field(default=0.0, ge=0.0, le=2.0)
+    GEMINI_THINKING_LEVEL: Literal["minimal", "low", "medium", "high"] = "low"
+    MAX_STAGE1_AI_CALLS_PER_PROJECT: int = Field(default=60, ge=1)
 
     # Optional local/pilot bootstrap invite code (disabled by default when unset)
     BOOTSTRAP_INVITE_CODE: str | None = None
