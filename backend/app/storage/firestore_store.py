@@ -9,12 +9,16 @@ from app.storage.base import (
     InviteInactiveError,
     InviteNotFoundError,
     InviteRecord,
+    ProjectAccessDeniedError,
     ProjectAlreadyExistsError,
     ProjectMetadata,
+    ProjectNotFoundError,
     QuotaExceededError,
     normalize_invite_code,
+    normalize_project_id,
     utc_now,
     validate_invite_code,
+    validate_project_id,
     validate_row_quota,
     validate_rows_to_consume,
 )
@@ -109,6 +113,7 @@ class FirestoreStore(BaseStore):
             protocol_version=data.get("protocol_version"),
             created_at=_parse_datetime(data["created_at"]),
             updated_at=_parse_datetime(data["updated_at"]),
+            project_data=data.get("project_data"),
         )
 
     def create_invite(
@@ -208,8 +213,14 @@ class FirestoreStore(BaseStore):
         return _update_in_transaction(transaction)
 
     def create_project(self, project: ProjectMetadata) -> ProjectMetadata:
+        normalized_project_id = validate_project_id(project.project_id)
         normalized_owner = validate_invite_code(project.owner_invite_code)
-        stored_project = project.model_copy(update={"owner_invite_code": normalized_owner})
+        stored_project = project.model_copy(
+            update={
+                "project_id": normalized_project_id,
+                "owner_invite_code": normalized_owner,
+            }
+        )
         doc_ref = (
             self._get_client()
             .collection(self.projects_collection_name)
@@ -223,6 +234,7 @@ class FirestoreStore(BaseStore):
             "protocol_version": stored_project.protocol_version,
             "created_at": stored_project.created_at.isoformat(),
             "updated_at": stored_project.updated_at.isoformat(),
+            "project_data": stored_project.project_data,
         }
         try:
             doc_ref.create(payload)
@@ -234,16 +246,86 @@ class FirestoreStore(BaseStore):
             raise
         return stored_project
 
-    def get_project(self, project_id: str) -> ProjectMetadata | None:
+    def get_project(
+        self,
+        project_id: str,
+        owner_invite_code: str | None = None,
+    ) -> ProjectMetadata | None:
+        normalized_project_id = normalize_project_id(project_id)
+        if normalized_project_id is None:
+            return None
+        normalized_owner: str | None = None
+        if owner_invite_code is not None:
+            normalized_owner = normalize_invite_code(owner_invite_code)
+            if normalized_owner is None:
+                return None
+
         snapshot = (
             self._get_client()
             .collection(self.projects_collection_name)
-            .document(project_id)
+            .document(normalized_project_id)
             .get()
         )
         if not snapshot.exists:
             return None
-        return self._doc_to_project(snapshot.to_dict() or {})
+        project = self._doc_to_project(snapshot.to_dict() or {})
+        if normalized_owner is not None and project.owner_invite_code != normalized_owner:
+            return None
+        return project
+
+    def update_project(
+        self,
+        project: ProjectMetadata,
+        owner_invite_code: str | None = None,
+    ) -> ProjectMetadata:
+        normalized_project_id = validate_project_id(project.project_id)
+        normalized_project_owner = validate_invite_code(project.owner_invite_code)
+        expected_owner = (
+            validate_invite_code(owner_invite_code)
+            if owner_invite_code is not None
+            else normalized_project_owner
+        )
+        if normalized_project_owner != expected_owner:
+            raise ProjectAccessDeniedError(
+                f"Invite code '{expected_owner}' cannot modify project '{normalized_project_id}'."
+            )
+
+        from google.cloud import firestore
+
+        client = self._get_client()
+        doc_ref = client.collection(self.projects_collection_name).document(normalized_project_id)
+        transaction = client.transaction()
+
+        @firestore.transactional
+        def _update_in_transaction(txn: Any) -> ProjectMetadata:
+            snapshot = doc_ref.get(transaction=txn)
+            if not snapshot.exists:
+                raise ProjectNotFoundError(f"Project not found: {normalized_project_id}")
+            existing = self._doc_to_project(snapshot.to_dict() or {})
+            if existing.owner_invite_code != expected_owner:
+                raise ProjectAccessDeniedError(
+                    f"Invite code '{expected_owner}' does not own project '{normalized_project_id}'."
+                )
+            now = utc_now()
+            updates = {
+                "title": project.title,
+                "current_stage": project.current_stage,
+                "protocol_version": project.protocol_version,
+                "updated_at": now.isoformat(),
+                "project_data": project.project_data,
+            }
+            txn.update(doc_ref, updates)
+            return existing.model_copy(
+                update={
+                    "title": project.title,
+                    "current_stage": project.current_stage,
+                    "protocol_version": project.protocol_version,
+                    "updated_at": now,
+                    "project_data": project.project_data,
+                }
+            )
+
+        return _update_in_transaction(transaction)
 
     def list_projects(self, owner_invite_code: str | None = None) -> list[ProjectMetadata]:
         collection = self._get_client().collection(self.projects_collection_name)
