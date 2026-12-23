@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.auth import require_active_invite
 from app.core.models import (
+    BatchRunSummaryRecord,
     CalibrationRunRecord,
     DecisionLogEntry,
     LiteratureSearchSuggestionRecord,
@@ -82,6 +83,7 @@ class ProjectResponse(BaseModel):
     stage2_approved_version_id: str | None = None
     stage2_gate_rationale: str = ""
     stage2_pilot_case_indices: list[int] = Field(default_factory=list)
+    batch_runs: list[BatchRunSummaryRecord] = Field(default_factory=list)
     cognitive_load_warning: str | None = None
     readiness_advisories: list[ReadinessAdvisory] = Field(default_factory=list)
 
@@ -123,6 +125,7 @@ def to_project_response(meta: ProjectMetadata, project: ResearchProject) -> Proj
         stage2_approved_version_id=project.stage2_approved_version_id,
         stage2_gate_rationale=project.stage2_gate_rationale,
         stage2_pilot_case_indices=project.stage2_pilot_case_indices,
+        batch_runs=project.batch_runs,
         cognitive_load_warning=project.draft_snapshot.cognitive_load_warning,
         readiness_advisories=project.readiness_advisories(),
     )

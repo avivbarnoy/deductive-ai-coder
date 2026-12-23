@@ -22,7 +22,7 @@ export const WORKFLOW_STAGES: WorkflowStage[] = [
       "PII / responsible-data triage checklist",
       "Study metadata and project record initialization",
     ],
-    milestoneStatus: "Active (Milestone 2)",
+    milestoneStatus: "Active (v0.2.0-beta.1)",
   },
   {
     index: 1,
@@ -37,7 +37,7 @@ export const WORKFLOW_STAGES: WorkflowStage[] = [
       "Inclusion/exclusion boundaries and edge-case rules",
       "Immutable frozen protocol version ready for calibration",
     ],
-    milestoneStatus: "Stage 0 summary & literature tester active",
+    milestoneStatus: "Active (v0.2.0-beta.1)",
   },
   {
     index: 2,
@@ -52,7 +52,7 @@ export const WORKFLOW_STAGES: WorkflowStage[] = [
       "Disagreement diagnostics and case rationales",
       "Tracked protocol refinements across calibration rounds",
     ],
-    milestoneStatus: "Planned for upcoming milestone",
+    milestoneStatus: "Active (v0.2.0-beta.1)",
   },
   {
     index: 3,
@@ -67,7 +67,7 @@ export const WORKFLOW_STAGES: WorkflowStage[] = [
       "Per-row model output, confidence/rationale, and error log",
       "Quota-accounted execution audit record",
     ],
-    milestoneStatus: "Planned for upcoming milestone",
+    milestoneStatus: "Active (v0.2.0-beta.1)",
   },
   {
     index: 4,
@@ -82,6 +82,6 @@ export const WORKFLOW_STAGES: WorkflowStage[] = [
       "Machine-readable JSON audit log and protocol snapshot",
       "Analysis-ready coded dataset exports",
     ],
-    milestoneStatus: "Planned for upcoming milestone",
+    milestoneStatus: "Active (v0.2.0-beta.1)",
   },
 ];

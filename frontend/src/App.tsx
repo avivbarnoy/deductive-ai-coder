@@ -5,9 +5,12 @@ import { PublicCoder2View } from "./components/PublicCoder2View";
 import { Stage0Triage } from "./components/Stage0Triage";
 import { Stage1Panel } from "./components/Stage1Panel";
 import { Stage2Panel } from "./components/Stage2Panel";
+import { Stage3Panel } from "./components/Stage3Panel";
+import { Stage4Panel } from "./components/Stage4Panel";
 import { StagePlaceholderCards } from "./components/StagePlaceholderCards";
 import { StageProgressHeader } from "./components/StageProgressHeader";
 import { WORKFLOW_STAGES } from "./data/stages";
+import type { BatchCaseCodedResult } from "./lib/batchCheckpointDb";
 import {
   clearLocalDataset,
   type ParsedLocalDataset,
@@ -27,7 +30,10 @@ export function App() {
   const [activeProject, setActiveProject] = useState<ProjectResponse | null>(null);
   const [localDataset, setLocalDataset] = useState<ParsedLocalDataset | null>(null);
   const [strippedPayload, setStrippedPayload] = useState<StrippedDatasetPayload | null>(null);
-  const [, setCalibrationHumanCodes] = useState<Record<string, string[]>>({});
+  const [calibrationHumanCodes, setCalibrationHumanCodes] = useState<Record<string, string[]>>({});
+  const [batchResultsByCaseId, setBatchResultsByCaseId] = useState<
+    Record<string, BatchCaseCodedResult>
+  >({});
 
   if (coder2Token) {
     return <PublicCoder2View token={coder2Token} />;
@@ -57,6 +63,8 @@ export function App() {
     setActiveProject(null);
     setLocalDataset(null);
     setStrippedPayload(null);
+    setCalibrationHumanCodes({});
+    setBatchResultsByCaseId({});
     setActiveStageIndex(0);
   }
 
@@ -131,6 +139,31 @@ export function App() {
             onCalibrationHumanCodesSaved={setCalibrationHumanCodes}
             onReturnToStage1={() => setActiveStageIndex(1)}
             onAdvanceToStage3={() => setActiveStageIndex(3)}
+          />
+        ) : activeStageIndex === 3 && activeProject ? (
+          <Stage3Panel
+            activeInviteCode={activeInviteCode}
+            remainingQuota={verifiedInvite?.remaining_rows ?? null}
+            project={activeProject}
+            localDataset={localDataset}
+            strippedPayload={strippedPayload}
+            calibrationHumanCodes={calibrationHumanCodes}
+            batchResultsByCaseId={batchResultsByCaseId}
+            onLocalDatasetChange={handleLocalDatasetChange}
+            onBatchResultsChange={setBatchResultsByCaseId}
+            onProjectUpdated={setActiveProject}
+            onQuotaUpdated={handleQuotaUpdated}
+            onReturnToStage2={() => setActiveStageIndex(2)}
+            onAdvanceToStage4={() => setActiveStageIndex(4)}
+          />
+        ) : activeStageIndex === 4 && activeProject ? (
+          <Stage4Panel
+            activeInviteCode={activeInviteCode}
+            project={activeProject}
+            localDataset={localDataset}
+            strippedPayload={strippedPayload}
+            batchResultsByCaseId={batchResultsByCaseId}
+            onReturnToStage3={() => setActiveStageIndex(3)}
           />
         ) : (
           <StagePlaceholderCards

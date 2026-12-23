@@ -226,6 +226,31 @@ export interface RepeatabilitySummary {
   timestamp_utc?: string;
 }
 
+export type CalibrationMergePolicy =
+  | "uniform_ai"
+  | "retain_adjudicated_human_on_calibration";
+
+export interface BatchRunSummaryRecord {
+  run_id: string;
+  started_at_utc: string;
+  completed_at_utc: string;
+  protocol_version_id: string;
+  snapshot_hash: string;
+  prompt_template_hash: string;
+  model_name: string;
+  temperature: number;
+  thinking_level: string;
+  text_column: string;
+  context_columns: string[];
+  calibration_merge_policy: CalibrationMergePolicy;
+  total_rows: number;
+  coded_ok_rows: number;
+  blank_skipped_rows: number;
+  ai_error_rows: number;
+  human_retained_rows: number;
+  code_distribution_counts: Record<string, number>;
+}
+
 export interface ProjectResponse {
   project_id: string;
   title: string;
@@ -246,6 +271,7 @@ export interface ProjectResponse {
   stage2_approved_version_id: string | null;
   stage2_gate_rationale: string;
   stage2_pilot_case_indices: number[];
+  batch_runs: BatchRunSummaryRecord[];
   cognitive_load_warning: string | null;
   readiness_advisories: ReadinessAdvisory[];
 }
@@ -609,6 +635,64 @@ export interface RepeatabilityCheckResponse {
   repeatability: RepeatabilitySummary;
   remaining_quota: number;
   project: ProjectResponse;
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3 & Stage 4: Resilient 1-Row Batch Coding & Exports
+// ---------------------------------------------------------------------------
+
+export interface CodeUnitRequest {
+  project_id: string;
+  protocol_version_id?: string | null;
+  case_id: string;
+  text: string;
+  context?: Record<string, string>;
+}
+
+export interface CodeUnitResponse {
+  case_id: string;
+  skipped_blank: boolean;
+  assigned_codes: string[];
+  assigned_labels: string[];
+  protocol_version_id: string;
+  model_name: string;
+  ai_error: string | null;
+  remaining_quota: number;
+}
+
+export interface FinalizeBatchRunRequest {
+  project_id: string;
+  protocol_version_id?: string | null;
+  started_at_utc: string;
+  completed_at_utc: string;
+  model_name: string;
+  text_column: string;
+  context_columns: string[];
+  calibration_merge_policy: CalibrationMergePolicy;
+  total_rows: number;
+  coded_ok_rows: number;
+  blank_skipped_rows: number;
+  ai_error_rows: number;
+  human_retained_rows: number;
+  code_distribution_counts: Record<string, number>;
+}
+
+export interface FinalizeBatchRunResponse {
+  batch_run: BatchRunSummaryRecord;
+  project: ProjectResponse;
+}
+
+export interface ExportDatasetRequest {
+  project_id: string;
+  format: "csv" | "xlsx" | "sav";
+  rows: Array<Record<string, string>>;
+  columns?: string[];
+  filename_stem?: string;
+}
+
+export interface ExportDatasetResult {
+  blob: Blob;
+  spssColumnMapping: Record<string, string> | null;
 }
 
 export interface LiteratureExtractionResponse {

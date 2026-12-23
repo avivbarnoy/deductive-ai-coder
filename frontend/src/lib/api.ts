@@ -2,10 +2,16 @@ import type {
   ApiErrorPayload,
   CoDesignRequest,
   CoDesignResponse,
+  CodeUnitRequest,
+  CodeUnitResponse,
   Coder2CaseInput,
   Coder2LinkStatusResponse,
   CreateProjectRequest,
   ExplainCaseResponse,
+  ExportDatasetRequest,
+  ExportDatasetResult,
+  FinalizeBatchRunRequest,
+  FinalizeBatchRunResponse,
   FreezeProtocolRequest,
   FreezeProtocolResponse,
   HealthStatus,
@@ -624,4 +630,105 @@ export async function recordStage2Decision(
     throw await parseErrorResponse(response, "Could not record Stage 2 gate decision.");
   }
   return (await response.json()) as ProjectResponse;
+}
+
+export async function codeStage3Unit(
+  inviteCode: string,
+  payload: CodeUnitRequest
+): Promise<CodeUnitResponse> {
+  const response = await fetch("/api/stage3/code-unit", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "X-Invite-Code": inviteCode,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response, "Unit coding request failed.");
+  }
+  return (await response.json()) as CodeUnitResponse;
+}
+
+export async function finalizeStage3Run(
+  inviteCode: string,
+  payload: FinalizeBatchRunRequest
+): Promise<FinalizeBatchRunResponse> {
+  const response = await fetch("/api/stage3/finalize-run", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "X-Invite-Code": inviteCode,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response, "Could not finalize batch coding summary.");
+  }
+  return (await response.json()) as FinalizeBatchRunResponse;
+}
+
+export async function downloadStage4ReportDocx(
+  inviteCode: string,
+  projectId: string
+): Promise<Blob> {
+  const response = await fetch(`/api/stage4/projects/${encodeURIComponent(projectId)}/report.docx`, {
+    method: "GET",
+    headers: {
+      "X-Invite-Code": inviteCode,
+    },
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response, "Could not generate Word methodological appendix.");
+  }
+  return await response.blob();
+}
+
+export async function downloadStage4AuditJson(
+  inviteCode: string,
+  projectId: string
+): Promise<Blob> {
+  const response = await fetch(`/api/stage4/projects/${encodeURIComponent(projectId)}/audit.json`, {
+    method: "GET",
+    headers: {
+      Accept: "application/json",
+      "X-Invite-Code": inviteCode,
+    },
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response, "Could not download audit JSON.");
+  }
+  return await response.blob();
+}
+
+export async function exportStage4Dataset(
+  inviteCode: string,
+  payload: ExportDatasetRequest
+): Promise<ExportDatasetResult> {
+  const response = await fetch("/api/stage4/export-dataset", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Invite-Code": inviteCode,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response, "Could not export dataset.");
+  }
+  const mappingHeader = response.headers.get("X-SPSS-Column-Mapping");
+  let spssColumnMapping: Record<string, string> | null = null;
+  if (mappingHeader) {
+    try {
+      spssColumnMapping = JSON.parse(mappingHeader) as Record<string, string>;
+    } catch {
+      spssColumnMapping = null;
+    }
+  }
+  return {
+    blob: await response.blob(),
+    spssColumnMapping,
+  };
 }

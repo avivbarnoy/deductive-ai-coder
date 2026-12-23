@@ -662,6 +662,34 @@ class CalibrationRunRecord(BaseModel):
     repeatability_summary: dict[str, Any] | None = None
 
 
+class BatchRunSummaryRecord(BaseModel):
+    """Privacy-safe Stage 3 batch-coding execution summary (ZERO raw participant text)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str = Field(default_factory=lambda: f"batch_{uuid4().hex[:10]}")
+    started_at_utc: datetime = Field(default_factory=utc_now)
+    completed_at_utc: datetime = Field(default_factory=utc_now)
+    protocol_version_id: str = Field(..., min_length=1, max_length=64)
+    snapshot_hash: str = ""
+    prompt_template_hash: str = ""
+    model_name: str = ""
+    temperature: float = 0.0
+    thinking_level: str = "low"
+    text_column: str = ""
+    context_columns: list[str] = Field(default_factory=list)
+    calibration_merge_policy: Literal[
+        "uniform_ai",
+        "retain_adjudicated_human_on_calibration",
+    ] = "uniform_ai"
+    total_rows: int = Field(..., ge=0)
+    coded_ok_rows: int = Field(..., ge=0)
+    blank_skipped_rows: int = Field(default=0, ge=0)
+    ai_error_rows: int = Field(default=0, ge=0)
+    human_retained_rows: int = Field(default=0, ge=0)
+    code_distribution_counts: dict[str, int] = Field(default_factory=dict)
+
+
 class ResearchProject(BaseModel):
     """Portable, privacy-safe research project state (never persists raw participant data)."""
 
@@ -684,6 +712,7 @@ class ResearchProject(BaseModel):
     stage2_approved_version_id: str | None = None
     stage2_gate_rationale: str = ""
     stage2_pilot_case_indices: list[int] = Field(default_factory=list)
+    batch_runs: list[BatchRunSummaryRecord] = Field(default_factory=list)
 
     @field_validator("project_id", mode="before")
     @classmethod
