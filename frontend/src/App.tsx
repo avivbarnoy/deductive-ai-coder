@@ -1,8 +1,10 @@
 import { useState } from "react";
 import { HealthFooter } from "./components/HealthFooter";
 import { InviteVerificationBar } from "./components/InviteVerificationBar";
+import { PublicCoder2View } from "./components/PublicCoder2View";
 import { Stage0Triage } from "./components/Stage0Triage";
 import { Stage1Panel } from "./components/Stage1Panel";
+import { Stage2Panel } from "./components/Stage2Panel";
 import { StagePlaceholderCards } from "./components/StagePlaceholderCards";
 import { StageProgressHeader } from "./components/StageProgressHeader";
 import { WORKFLOW_STAGES } from "./data/stages";
@@ -14,16 +16,38 @@ import {
 import type { ProjectResponse, VerifyInviteResponse } from "./types/api";
 
 export function App() {
+  const coder2Token =
+    typeof window !== "undefined"
+      ? new URLSearchParams(window.location.search).get("coder2_token")
+      : null;
+
   const [activeStageIndex, setActiveStageIndex] = useState(0);
   const [verifiedInvite, setVerifiedInvite] = useState<VerifyInviteResponse | null>(null);
   const [activeInviteCode, setActiveInviteCode] = useState<string | null>(null);
   const [activeProject, setActiveProject] = useState<ProjectResponse | null>(null);
   const [localDataset, setLocalDataset] = useState<ParsedLocalDataset | null>(null);
   const [strippedPayload, setStrippedPayload] = useState<StrippedDatasetPayload | null>(null);
+  const [, setCalibrationHumanCodes] = useState<Record<string, string[]>>({});
+
+  if (coder2Token) {
+    return <PublicCoder2View token={coder2Token} />;
+  }
 
   function handleVerified(result: VerifyInviteResponse, inviteCode: string) {
     setVerifiedInvite(result);
     setActiveInviteCode(inviteCode);
+  }
+
+  function handleQuotaUpdated(remainingRows: number) {
+    setVerifiedInvite((prev) =>
+      prev
+        ? {
+            ...prev,
+            remaining_rows: remainingRows,
+            rows_used: Math.max(0, prev.row_quota - remainingRows),
+          }
+        : prev
+    );
   }
 
   function handleClearSession() {
@@ -94,6 +118,19 @@ export function App() {
             onProjectUpdated={setActiveProject}
             onReturnToStage0={() => setActiveStageIndex(0)}
             onAdvanceToStage2={() => setActiveStageIndex(2)}
+          />
+        ) : activeStageIndex === 2 && activeProject ? (
+          <Stage2Panel
+            activeInviteCode={activeInviteCode}
+            project={activeProject}
+            localDataset={localDataset}
+            strippedPayload={strippedPayload}
+            onLocalDatasetChange={handleLocalDatasetChange}
+            onProjectUpdated={setActiveProject}
+            onQuotaUpdated={handleQuotaUpdated}
+            onCalibrationHumanCodesSaved={setCalibrationHumanCodes}
+            onReturnToStage1={() => setActiveStageIndex(1)}
+            onAdvanceToStage3={() => setActiveStageIndex(3)}
           />
         ) : (
           <StagePlaceholderCards

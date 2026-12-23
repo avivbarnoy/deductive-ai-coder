@@ -2,16 +2,27 @@ import type {
   ApiErrorPayload,
   CoDesignRequest,
   CoDesignResponse,
+  Coder2CaseInput,
+  Coder2LinkStatusResponse,
   CreateProjectRequest,
+  ExplainCaseResponse,
   FreezeProtocolRequest,
   FreezeProtocolResponse,
   HealthStatus,
   LiteratureExtractionResponse,
+  ParsedHumanCodingSheet,
   ProjectListResponse,
   ProjectResponse,
+  PublicCoder2AssignmentResponse,
+  RecommendSampleRequest,
+  RecommendSampleResponse,
+  RepeatabilityCheckResponse,
   ResolveProposalRequest,
+  RunCalibrationRequest,
+  RunCalibrationResponse,
   SuggestLiteratureRequest,
   SuggestLiteratureResponse,
+  SuggestRefinementsResponse,
   TabularInspectResponse,
   UpdateProjectRequest,
   ValidationErrorDetail,
@@ -321,4 +332,296 @@ export async function freezeStage1Protocol(
   }
 
   return (await response.json()) as FreezeProtocolResponse;
+}
+
+export async function recommendStage2Sample(
+  inviteCode: string,
+  payload: RecommendSampleRequest
+): Promise<RecommendSampleResponse> {
+  const response = await fetch("/api/stage2/recommend-sample", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "X-Invite-Code": inviteCode,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response, "Could not calculate calibration sample size.");
+  }
+  return (await response.json()) as RecommendSampleResponse;
+}
+
+export async function downloadCoder2Workbook(
+  inviteCode: string,
+  projectId: string,
+  protocolVersionId: string | null,
+  cases: Coder2CaseInput[]
+): Promise<Blob> {
+  const response = await fetch("/api/stage2/coder2-workbook", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Invite-Code": inviteCode,
+    },
+    body: JSON.stringify({
+      project_id: projectId,
+      protocol_version_id: protocolVersionId,
+      cases,
+    }),
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response, "Could not generate Coder-2 Excel workbook.");
+  }
+  return await response.blob();
+}
+
+export async function parseHumanCodingSheet(
+  inviteCode: string,
+  projectId: string,
+  protocolVersionId: string | null,
+  file: File
+): Promise<ParsedHumanCodingSheet> {
+  const formData = new FormData();
+  formData.append("file", file, file.name);
+  formData.append("project_id", projectId);
+  if (protocolVersionId) {
+    formData.append("protocol_version_id", protocolVersionId);
+  }
+  const response = await fetch("/api/stage2/parse-human-sheet", {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "X-Invite-Code": inviteCode,
+    },
+    body: formData,
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response, "Could not parse uploaded human coding sheet.");
+  }
+  return (await response.json()) as ParsedHumanCodingSheet;
+}
+
+export async function createCoder2Link(
+  inviteCode: string,
+  projectId: string,
+  protocolVersionId: string | null,
+  cases: Coder2CaseInput[],
+  expiresDays = 7
+): Promise<Coder2LinkStatusResponse> {
+  const response = await fetch("/api/stage2/coder2-link", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "X-Invite-Code": inviteCode,
+    },
+    body: JSON.stringify({
+      project_id: projectId,
+      protocol_version_id: protocolVersionId,
+      cases,
+      expires_days: expiresDays,
+    }),
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response, "Could not create shareable Coder-2 link.");
+  }
+  return (await response.json()) as Coder2LinkStatusResponse;
+}
+
+export async function getCoder2LinkStatus(
+  inviteCode: string,
+  token: string
+): Promise<Coder2LinkStatusResponse> {
+  const response = await fetch(`/api/stage2/coder2-link/${encodeURIComponent(token)}`, {
+    method: "GET",
+    headers: {
+      Accept: "application/json",
+      "X-Invite-Code": inviteCode,
+    },
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response, "Could not check Coder-2 link status.");
+  }
+  return (await response.json()) as Coder2LinkStatusResponse;
+}
+
+export async function purgeCoder2Link(
+  inviteCode: string,
+  token: string
+): Promise<Coder2LinkStatusResponse> {
+  const response = await fetch(`/api/stage2/coder2-link/${encodeURIComponent(token)}`, {
+    method: "DELETE",
+    headers: {
+      Accept: "application/json",
+      "X-Invite-Code": inviteCode,
+    },
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response, "Could not purge Coder-2 link.");
+  }
+  return (await response.json()) as Coder2LinkStatusResponse;
+}
+
+export async function fetchPublicCoder2Assignment(
+  token: string
+): Promise<PublicCoder2AssignmentResponse> {
+  const response = await fetch(`/api/public/coder2/${encodeURIComponent(token)}`, {
+    method: "GET",
+    headers: { Accept: "application/json" },
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response, "This coding link is invalid, expired, or purged.");
+  }
+  return (await response.json()) as PublicCoder2AssignmentResponse;
+}
+
+export async function submitPublicCoder2Codes(
+  token: string,
+  coderLabel: string,
+  submittedCodes: Record<string, string[]>
+): Promise<{ status: "submitted"; cases_submitted: number; submitted_at_utc: string }> {
+  const response = await fetch(`/api/public/coder2/${encodeURIComponent(token)}/submit`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify({ coder_label: coderLabel, submitted_codes: submittedCodes }),
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response, "Could not submit coding selections.");
+  }
+  return (await response.json()) as {
+    status: "submitted";
+    cases_submitted: number;
+    submitted_at_utc: string;
+  };
+}
+
+export async function runStage2Calibration(
+  inviteCode: string,
+  payload: RunCalibrationRequest
+): Promise<RunCalibrationResponse> {
+  const response = await fetch("/api/stage2/run-calibration", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "X-Invite-Code": inviteCode,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response, "Stage 2 calibration run failed.");
+  }
+  return (await response.json()) as RunCalibrationResponse;
+}
+
+export async function runStage2RepeatabilityCheck(
+  inviteCode: string,
+  projectId: string,
+  protocolVersionId: string | null,
+  cases: Coder2CaseInput[],
+  nRuns = 3
+): Promise<RepeatabilityCheckResponse> {
+  const response = await fetch("/api/stage2/repeatability-check", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "X-Invite-Code": inviteCode,
+    },
+    body: JSON.stringify({
+      project_id: projectId,
+      protocol_version_id: protocolVersionId,
+      cases,
+      n_runs: nRuns,
+    }),
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response, "Repeatability check failed.");
+  }
+  return (await response.json()) as RepeatabilityCheckResponse;
+}
+
+export async function explainStage2Case(
+  inviteCode: string,
+  payload: {
+    project_id: string;
+    protocol_version_id?: string | null;
+    case_id: string;
+    text: string;
+    context?: Record<string, string>;
+    assigned_codes: string[];
+    question?: string;
+  }
+): Promise<ExplainCaseResponse> {
+  const response = await fetch("/api/stage2/explain-case", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "X-Invite-Code": inviteCode,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response, "Case explanation failed.");
+  }
+  return (await response.json()) as ExplainCaseResponse;
+}
+
+export async function suggestStage2Refinements(
+  inviteCode: string,
+  payload: {
+    project_id: string;
+    protocol_version_id?: string | null;
+    disagreements: Array<{
+      case_id: string;
+      text: string;
+      context?: Record<string, string>;
+      coder_assignments: Record<string, string[] | null>;
+    }>;
+    researcher_guidance?: string;
+  }
+): Promise<SuggestRefinementsResponse> {
+  const response = await fetch("/api/stage2/suggest-refinements", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "X-Invite-Code": inviteCode,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response, "Could not generate codebook refinement suggestions.");
+  }
+  return (await response.json()) as SuggestRefinementsResponse;
+}
+
+export async function recordStage2Decision(
+  inviteCode: string,
+  payload: {
+    project_id: string;
+    protocol_version_id?: string | null;
+    decision: "return_to_stage1" | "proceed_to_stage3";
+    justification?: string;
+  }
+): Promise<ProjectResponse> {
+  const response = await fetch("/api/stage2/record-decision", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "X-Invite-Code": inviteCode,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    throw await parseErrorResponse(response, "Could not record Stage 2 gate decision.");
+  }
+  return (await response.json()) as ProjectResponse;
 }

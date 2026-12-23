@@ -110,6 +110,31 @@ class QuotaExceededError(StorageError):
     """Raised when requested row consumption exceeds an invite's remaining quota."""
 
 
+class Coder2AssignmentNotFoundError(StorageError, KeyError):
+    """Raised when a Coder-2 shareable link token does not exist."""
+
+
+class Coder2AssignmentExpiredError(StorageError):
+    """Raised when a Coder-2 shareable link has expired or been purged."""
+
+
+class Coder2AssignmentRecord(BaseModel):
+    """Transient PII-free Coder-2 calibration link assignment (no_pii_direct_upload ONLY)."""
+
+    token: str = Field(..., min_length=16, max_length=128)
+    project_id: str = Field(..., min_length=1, max_length=128)
+    owner_invite_code: str = Field(..., min_length=3, max_length=64)
+    protocol_version_id: str = Field(..., min_length=1, max_length=64)
+    frozen_snapshot_json: dict[str, Any]
+    cases_json: list[dict[str, Any]] = Field(default_factory=list)
+    submitted_codes_json: dict[str, list[str]] | None = None
+    coder_label: str = ""
+    submitted_at_utc: datetime | None = None
+    created_at_utc: datetime = Field(default_factory=utc_now)
+    expires_at_utc: datetime
+    purged_at_utc: datetime | None = None
+
+
 class InviteRecord(BaseModel):
     """Tester invite code and row quota record."""
 
@@ -192,6 +217,34 @@ class BaseStore(ABC):
     @abstractmethod
     def list_projects(self, owner_invite_code: str | None = None) -> list[ProjectMetadata]:
         """List stored projects, optionally filtered by owner invite code."""
+
+    @abstractmethod
+    def create_coder2_assignment(
+        self,
+        assignment: Coder2AssignmentRecord,
+    ) -> Coder2AssignmentRecord:
+        """Persist a transient PII-free Coder-2 web link assignment."""
+
+    @abstractmethod
+    def get_coder2_assignment(self, token: str) -> Coder2AssignmentRecord | None:
+        """Retrieve a Coder-2 assignment by secret token."""
+
+    @abstractmethod
+    def submit_coder2_codes(
+        self,
+        token: str,
+        submitted_codes: dict[str, list[str]],
+        coder_label: str = "",
+    ) -> Coder2AssignmentRecord:
+        """Record Coder-2 code selections for an active, non-expired assignment."""
+
+    @abstractmethod
+    def purge_coder2_assignment(
+        self,
+        token: str,
+        owner_invite_code: str,
+    ) -> Coder2AssignmentRecord:
+        """Immediately purge cases_json and deactivate a Coder-2 assignment (owner-only)."""
 
     @abstractmethod
     def close(self) -> None:

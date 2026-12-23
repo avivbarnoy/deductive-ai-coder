@@ -8,6 +8,9 @@ from pathlib import Path
 
 from app.storage.base import (
     BaseStore,
+    Coder2AssignmentExpiredError,
+    Coder2AssignmentNotFoundError,
+    Coder2AssignmentRecord,
     InviteAlreadyExistsError,
     InviteInactiveError,
     InviteNotFoundError,
@@ -79,6 +82,24 @@ class SQLiteStore(BaseStore):
 
                     CREATE INDEX IF NOT EXISTS idx_projects_owner
                         ON projects (owner_invite_code);
+
+                    CREATE TABLE IF NOT EXISTS coder2_assignments (
+                        token TEXT PRIMARY KEY,
+                        project_id TEXT NOT NULL,
+                        owner_invite_code TEXT NOT NULL,
+                        protocol_version_id TEXT NOT NULL,
+                        frozen_snapshot_json TEXT NOT NULL,
+                        cases_json TEXT NOT NULL,
+                        submitted_codes_json TEXT,
+                        coder_label TEXT NOT NULL DEFAULT '',
+                        submitted_at_utc TEXT,
+                        created_at_utc TEXT NOT NULL,
+                        expires_at_utc TEXT NOT NULL,
+                        purged_at_utc TEXT
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_coder2_project
+                        ON coder2_assignments (project_id, owner_invite_code);
                     """
                 )
                 existing_columns = {
@@ -357,6 +378,166 @@ class SQLiteStore(BaseStore):
                     "SELECT * FROM projects ORDER BY created_at DESC"
                 ).fetchall()
             return [self._row_to_project(row) for row in rows]
+
+    @staticmethod
+    def _row_to_coder2_assignment(row: sqlite3.Row) -> Coder2AssignmentRecord:
+        return Coder2AssignmentRecord(
+            token=row["token"],
+            project_id=row["project_id"],
+            owner_invite_code=row["owner_invite_code"],
+            protocol_version_id=row["protocol_version_id"],
+            frozen_snapshot_json=json.loads(row["frozen_snapshot_json"]),
+            cases_json=json.loads(row["cases_json"]),
+            submitted_codes_json=(
+                json.loads(row["submitted_codes_json"])
+                if row["submitted_codes_json"] is not None
+                else None
+            ),
+            coder_label=row["coder_label"],
+            submitted_at_utc=(
+                datetime.fromisoformat(row["submitted_at_utc"])
+                if row["submitted_at_utc"] is not None
+                else None
+            ),
+            created_at_utc=datetime.fromisoformat(row["created_at_utc"]),
+            expires_at_utc=datetime.fromisoformat(row["expires_at_utc"]),
+            purged_at_utc=(
+                datetime.fromisoformat(row["purged_at_utc"])
+                if row["purged_at_utc"] is not None
+                else None
+            ),
+        )
+
+    def create_coder2_assignment(
+        self,
+        assignment: Coder2AssignmentRecord,
+    ) -> Coder2AssignmentRecord:
+        normalized_project_id = validate_project_id(assignment.project_id)
+        normalized_owner = validate_invite_code(assignment.owner_invite_code)
+        stored = assignment.model_copy(
+            update={
+                "project_id": normalized_project_id,
+                "owner_invite_code": normalized_owner,
+            }
+        )
+        with self._lock:
+            conn = self._get_connection()
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO coder2_assignments (
+                        token, project_id, owner_invite_code, protocol_version_id,
+                        frozen_snapshot_json, cases_json, submitted_codes_json, coder_label,
+                        submitted_at_utc, created_at_utc, expires_at_utc, purged_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        stored.token,
+                        stored.project_id,
+                        stored.owner_invite_code,
+                        stored.protocol_version_id,
+                        json.dumps(stored.frozen_snapshot_json, ensure_ascii=False),
+                        json.dumps(stored.cases_json, ensure_ascii=False),
+                        (
+                            json.dumps(stored.submitted_codes_json, ensure_ascii=False)
+                            if stored.submitted_codes_json is not None
+                            else None
+                        ),
+                        stored.coder_label,
+                        stored.submitted_at_utc.isoformat() if stored.submitted_at_utc else None,
+                        stored.created_at_utc.isoformat(),
+                        stored.expires_at_utc.isoformat(),
+                        stored.purged_at_utc.isoformat() if stored.purged_at_utc else None,
+                    ),
+                )
+        return stored
+
+    def get_coder2_assignment(self, token: str) -> Coder2AssignmentRecord | None:
+        cleaned = (token or "").strip()
+        if not cleaned:
+            return None
+        with self._lock:
+            conn = self._get_connection()
+            row = conn.execute(
+                "SELECT * FROM coder2_assignments WHERE token = ?",
+                (cleaned,),
+            ).fetchone()
+            return self._row_to_coder2_assignment(row) if row is not None else None
+
+    def submit_coder2_codes(
+        self,
+        token: str,
+        submitted_codes: dict[str, list[str]],
+        coder_label: str = "",
+    ) -> Coder2AssignmentRecord:
+        cleaned = (token or "").strip()
+        now = utc_now()
+        with self._lock:
+            conn = self._get_connection()
+            with conn:
+                row = conn.execute(
+                    "SELECT * FROM coder2_assignments WHERE token = ?",
+                    (cleaned,),
+                ).fetchone()
+                if row is None:
+                    raise Coder2AssignmentNotFoundError("Coder-2 link not found.")
+                existing = self._row_to_coder2_assignment(row)
+                if existing.purged_at_utc is not None or existing.expires_at_utc <= now:
+                    raise Coder2AssignmentExpiredError("Coder-2 link has expired or been purged.")
+                conn.execute(
+                    """
+                    UPDATE coder2_assignments
+                    SET submitted_codes_json = ?, coder_label = ?, submitted_at_utc = ?
+                    WHERE token = ?
+                    """,
+                    (
+                        json.dumps(submitted_codes, ensure_ascii=False),
+                        coder_label.strip(),
+                        now.isoformat(),
+                        cleaned,
+                    ),
+                )
+                updated_row = conn.execute(
+                    "SELECT * FROM coder2_assignments WHERE token = ?",
+                    (cleaned,),
+                ).fetchone()
+                assert updated_row is not None
+                return self._row_to_coder2_assignment(updated_row)
+
+    def purge_coder2_assignment(
+        self,
+        token: str,
+        owner_invite_code: str,
+    ) -> Coder2AssignmentRecord:
+        cleaned = (token or "").strip()
+        expected_owner = validate_invite_code(owner_invite_code)
+        now = utc_now()
+        with self._lock:
+            conn = self._get_connection()
+            with conn:
+                row = conn.execute(
+                    "SELECT * FROM coder2_assignments WHERE token = ?",
+                    (cleaned,),
+                ).fetchone()
+                if row is None:
+                    raise Coder2AssignmentNotFoundError("Coder-2 link not found.")
+                existing = self._row_to_coder2_assignment(row)
+                if existing.owner_invite_code != expected_owner:
+                    raise ProjectAccessDeniedError("Invite code does not own this Coder-2 link.")
+                conn.execute(
+                    """
+                    UPDATE coder2_assignments
+                    SET cases_json = ?, purged_at_utc = ?
+                    WHERE token = ? AND owner_invite_code = ?
+                    """,
+                    ("[]", now.isoformat(), cleaned, expected_owner),
+                )
+                updated_row = conn.execute(
+                    "SELECT * FROM coder2_assignments WHERE token = ?",
+                    (cleaned,),
+                ).fetchone()
+                assert updated_row is not None
+                return self._row_to_coder2_assignment(updated_row)
 
     def close(self) -> None:
         with self._lock:

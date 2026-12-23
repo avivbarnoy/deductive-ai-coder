@@ -5,10 +5,18 @@ import re
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
+import openpyxl
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.datavalidation import DataValidation
 import pandas as pd
 import pyreadstat
 from pandas.errors import EmptyDataError, ParserError
+from pydantic import BaseModel, Field
+
+from app.core.models import ProtocolSnapshot, ProtocolVersion
 
 MAX_TABULAR_FILE_BYTES = 25 * 1024 * 1024  # 25 MB
 SUPPORTED_TABULAR_EXTENSIONS = frozenset({".csv", ".xlsx", ".sav"})
@@ -387,3 +395,443 @@ def dataframe_preview_rows(
             record[str(col)] = text
         preview.append(record)
     return preview
+
+
+class ParsedHumanSheetOutOfSchemaEntry(BaseModel):
+    case_id: str
+    raw_value: str
+    reason: str
+
+
+class ParsedHumanCodingSheet(BaseModel):
+    ratings_by_case_id: dict[str, list[str] | None] = Field(default_factory=dict)
+    missing_case_ids: list[str] = Field(default_factory=list)
+    out_of_schema_entries: list[ParsedHumanSheetOutOfSchemaEntry] = Field(default_factory=list)
+    total_rows: int = 0
+
+
+def build_coder2_workbook_bytes(
+    version: ProtocolVersion,
+    cases: Sequence[dict[str, Any]],
+) -> bytes:
+    """Generate a pre-formatted 2-tab Coder-2 Excel (.xlsx) workbook with locked dropdowns.
+
+    Tab 1 (`Frozen_Codebook`): Read-only reference table + hidden validation lists so >255-char
+        code lists never break Excel's inline DataValidation formula limit.
+    Tab 2 (`Coding_Sheet`): Case rows with strict dropdown validation for single or multi mode.
+    """
+    snapshot = version.snapshot
+    assignable = snapshot.assignable_codes
+    if not assignable:
+        raise ValueError("Frozen protocol has no assignable codes for Coder-2 workbook export.")
+
+    wb = openpyxl.Workbook()
+
+    # -----------------------------------------------------------------------
+    # Tab 1: Frozen_Codebook
+    # -----------------------------------------------------------------------
+    ws_cb = wb.active
+    assert ws_cb is not None
+    ws_cb.title = "Frozen_Codebook"
+
+    header_fill = PatternFill(start_color="1E1B4B", end_color="1E1B4B", fill_type="solid")
+    header_font = Font(color="FFFFFF", bold=True)
+    subhead_fill = PatternFill(start_color="EEF2FF", end_color="EEF2FF", fill_type="solid")
+    bold_font = Font(bold=True)
+    wrap_top = Alignment(vertical="top", wrap_text=True)
+
+    meta_rows = [
+        ("Project Name", snapshot.project_name),
+        ("Protocol Version", version.version_id),
+        ("Snapshot SHA-256", version.snapshot_hash),
+        ("Unit of Analysis", snapshot.unit_of_analysis),
+        ("Coding Mode", snapshot.coding_mode),
+        ("Allow Empty Multi-Code", "Yes" if snapshot.allow_empty_multicode else "No"),
+        ("General Instructions", snapshot.general_instructions or "(None)"),
+    ]
+    for r_idx, (label, val) in enumerate(meta_rows, start=1):
+        c1 = ws_cb.cell(row=r_idx, column=1, value=label)
+        c2 = ws_cb.cell(row=r_idx, column=2, value=val)
+        c1.font = bold_font
+        c1.fill = subhead_fill
+        c2.alignment = wrap_top
+
+    table_start_row = len(meta_rows) + 2
+    cb_headers = [
+        "Code ID",
+        "Name",
+        "Parent ID",
+        "Assignable",
+        "Definition",
+        "Include When",
+        "Exclude When",
+        "Examples",
+    ]
+    for c_idx, title in enumerate(cb_headers, start=1):
+        cell = ws_cb.cell(row=table_start_row, column=c_idx, value=title)
+        cell.font = header_font
+        cell.fill = header_fill
+
+    for offset, code in enumerate(snapshot.codes, start=1):
+        r = table_start_row + offset
+        values = [
+            code.code_id,
+            code.name,
+            code.parent_id or "",
+            "Yes" if code.is_assignable else "No (Header)",
+            code.definition,
+            code.include_when,
+            code.exclude_when,
+            code.examples,
+        ]
+        for c_idx, v in enumerate(values, start=1):
+            cell = ws_cb.cell(row=r, column=c_idx, value=v)
+            cell.alignment = wrap_top
+
+    # Hidden helper ranges on Tab 1 for Excel Data Validation (avoids 255-char inline limit)
+    ws_cb.cell(row=1, column=27, value="_ASSIGNABLE_CODES")
+    for idx, code in enumerate(assignable, start=2):
+        ws_cb.cell(row=idx, column=27, value=code.code_id)
+    ws_cb.cell(row=1, column=28, value="_BINARY_FLAG")
+    ws_cb.cell(row=2, column=28, value=0)
+    ws_cb.cell(row=3, column=28, value=1)
+    ws_cb.column_dimensions["AA"].hidden = True
+    ws_cb.column_dimensions["AB"].hidden = True
+
+    cb_widths = {1: 18, 2: 26, 3: 16, 4: 14, 5: 40, 6: 36, 7: 36, 8: 36}
+    for col_idx, width in cb_widths.items():
+        ws_cb.column_dimensions[get_column_letter(col_idx)].width = width
+    ws_cb.protection.sheet = True
+
+    # -----------------------------------------------------------------------
+    # Tab 2: Coding_Sheet
+    # -----------------------------------------------------------------------
+    ws_sheet = wb.create_sheet(title="Coding_Sheet")
+    has_context = any(bool(case.get("context")) for case in cases)
+
+    sheet_headers = ["Case_ID", "Text"]
+    if has_context:
+        sheet_headers.append("Context")
+
+    if snapshot.coding_mode == "single":
+        sheet_headers.extend(["Coder_Code", "Coder_Notes"])
+    else:
+        for code in assignable:
+            sheet_headers.append(f"CODE_{code.code_id}")
+        if snapshot.allow_empty_multicode:
+            sheet_headers.append("No_Code_Applies")
+        sheet_headers.append("Coder_Notes")
+
+    for c_idx, h in enumerate(sheet_headers, start=1):
+        cell = ws_sheet.cell(row=1, column=c_idx, value=h)
+        cell.font = header_font
+        cell.fill = header_fill
+
+    for r_idx, case in enumerate(cases, start=2):
+        ws_sheet.cell(row=r_idx, column=1, value=str(case.get("case_id", f"CASE_{r_idx - 1:04d}")))
+        text_cell = ws_sheet.cell(row=r_idx, column=2, value=str(case.get("text", "")))
+        text_cell.alignment = wrap_top
+        if has_context:
+            ctx = case.get("context") or {}
+            if isinstance(ctx, dict):
+                ctx_str = "; ".join(
+                    f"{k}: {v}" for k, v in ctx.items() if str(v).strip()
+                )
+            else:
+                ctx_str = str(ctx)
+            ctx_cell = ws_sheet.cell(row=r_idx, column=3, value=ctx_str)
+            ctx_cell.alignment = wrap_top
+
+    last_data_row = max(2, len(cases) + 1)
+    if snapshot.coding_mode == "single":
+        code_col_idx = sheet_headers.index("Coder_Code") + 1
+        code_col_letter = get_column_letter(code_col_idx)
+        assignable_end_row = len(assignable) + 1
+        dv = DataValidation(
+            type="list",
+            formula1=f"=Frozen_Codebook!$AA$2:$AA${assignable_end_row}",
+            allow_blank=True,
+        )
+        dv.error = "Select a valid assignable Code ID from the Frozen_Codebook tab."
+        dv.errorTitle = "Invalid Code ID"
+        ws_sheet.add_data_validation(dv)
+        dv.add(f"{code_col_letter}2:{code_col_letter}{last_data_row}")
+    else:
+        dv_bin = DataValidation(
+            type="list",
+            formula1="=Frozen_Codebook!$AB$2:$AB$3",
+            allow_blank=True,
+        )
+        dv_bin.error = "Enter 1 (code applies) or 0 (code does not apply)."
+        dv_bin.errorTitle = "Binary 0/1 Expected"
+        ws_sheet.add_data_validation(dv_bin)
+        for col_name in sheet_headers:
+            if col_name.startswith("CODE_") or col_name == "No_Code_Applies":
+                col_idx = sheet_headers.index(col_name) + 1
+                col_letter = get_column_letter(col_idx)
+                dv_bin.add(f"{col_letter}2:{col_letter}{last_data_row}")
+
+    ws_sheet.column_dimensions["A"].width = 16
+    ws_sheet.column_dimensions["B"].width = 64
+    if has_context:
+        ws_sheet.column_dimensions["C"].width = 32
+    for c_idx in range(4 if has_context else 3, len(sheet_headers) + 1):
+        ws_sheet.column_dimensions[get_column_letter(c_idx)].width = 20
+    ws_sheet.freeze_panes = "A2"
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _parse_binary_cell(val: Any) -> bool | None:
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return None
+    s = str(val).strip().lower()
+    if not s:
+        return None
+    if s in {"1", "1.0", "true", "yes", "y", "x"}:
+        return True
+    if s in {"0", "0.0", "false", "no", "n"}:
+        return False
+    raise ValueError(f"Expected 0 or 1, got '{val}'.")
+
+
+def parse_human_coding_sheet_bytes(
+    filename: str,
+    content: bytes,
+    snapshot: ProtocolSnapshot,
+) -> ParsedHumanCodingSheet:
+    """Parse an uploaded .xlsx or .csv human coding sheet against a frozen ProtocolSnapshot."""
+    safe_name = Path(filename or "coding_sheet").name
+    suffix = Path(safe_name).suffix.lower()
+    if suffix not in {".xlsx", ".csv"}:
+        raise ValueError("Human coding sheet must be a .xlsx or .csv file.")
+    if not content:
+        raise ValueError(f"Human coding sheet '{safe_name}' is empty.")
+
+    if suffix == ".csv":
+        df = _read_csv_bytes(content)
+    else:
+        try:
+            excel_file = pd.ExcelFile(io.BytesIO(content), engine="openpyxl")
+            target_sheet = (
+                "Coding_Sheet"
+                if "Coding_Sheet" in excel_file.sheet_names
+                else excel_file.sheet_names[0]
+            )
+            df = pd.read_excel(excel_file, sheet_name=target_sheet)
+        except Exception as exc:
+            raise ValueError(f"Could not parse Excel coding sheet '{safe_name}': {exc}") from exc
+
+    if df.empty or len(df.columns) == 0:
+        raise ValueError(f"Coding sheet '{safe_name}' contains no rows.")
+
+    df.columns = [str(c).strip() for c in df.columns]
+    col_lower_map = {c.lower(): c for c in df.columns}
+
+    case_id_col = (
+        col_lower_map.get("case_id")
+        or col_lower_map.get("caseid")
+        or col_lower_map.get("id")
+        or df.columns[0]
+    )
+
+    assignable = snapshot.assignable_codes
+    assignable_lower = {c.code_id.lower(): c.code_id for c in assignable}
+
+    ratings_by_case: dict[str, list[str] | None] = {}
+    missing_ids: list[str] = []
+    out_of_schema: list[ParsedHumanSheetOutOfSchemaEntry] = []
+
+    if snapshot.coding_mode == "single":
+        code_col = (
+            col_lower_map.get("coder_code")
+            or col_lower_map.get("human_code")
+            or col_lower_map.get("code")
+            or col_lower_map.get("code_id")
+            or col_lower_map.get("coder_codes")
+        )
+        if code_col is None:
+            raise ValueError(
+                "Could not find a 'Coder_Code' (or 'Human_Code' / 'Code') column in single-code sheet."
+            )
+
+        for _, row in df.iterrows():
+            case_id = str(row[case_id_col]).strip()
+            if not case_id or case_id.lower() == "nan":
+                continue
+            raw_val = row[code_col]
+            if raw_val is None or (isinstance(raw_val, float) and pd.isna(raw_val)):
+                ratings_by_case[case_id] = None
+                missing_ids.append(case_id)
+                continue
+            token = str(raw_val).strip()
+            if not token:
+                ratings_by_case[case_id] = None
+                missing_ids.append(case_id)
+                continue
+            canonical = assignable_lower.get(token.lower())
+            if canonical is None:
+                ratings_by_case[case_id] = None
+                out_of_schema.append(
+                    ParsedHumanSheetOutOfSchemaEntry(
+                        case_id=case_id,
+                        raw_value=token,
+                        reason=f"'{token}' is not an assignable code_id in the frozen protocol.",
+                    )
+                )
+            else:
+                ratings_by_case[case_id] = [canonical]
+
+        return ParsedHumanCodingSheet(
+            ratings_by_case_id=ratings_by_case,
+            missing_case_ids=missing_ids,
+            out_of_schema_entries=out_of_schema,
+            total_rows=len(ratings_by_case),
+        )
+
+    # Multi-code mode: detect CODE_<code_id> binary columns OR single comma/semicolon Coder_Codes col
+    binary_code_cols: dict[str, str] = {}
+    for col in df.columns:
+        if col.upper().startswith("CODE_"):
+            suffix_id = col[5:].strip()
+            canonical = assignable_lower.get(suffix_id.lower())
+            if canonical is not None:
+                binary_code_cols[canonical] = col
+
+    no_code_col = col_lower_map.get("no_code_applies")
+    single_list_col = (
+        col_lower_map.get("coder_codes")
+        or col_lower_map.get("human_codes")
+        or col_lower_map.get("coder_code")
+        or col_lower_map.get("codes")
+    )
+
+    if not binary_code_cols and single_list_col is None:
+        raise ValueError(
+            "Multi-code sheet must include either 'CODE_<code_id>' binary columns or a "
+            "'Coder_Codes' column with comma/semicolon-separated code IDs."
+        )
+
+    for _, row in df.iterrows():
+        case_id = str(row[case_id_col]).strip()
+        if not case_id or case_id.lower() == "nan":
+            continue
+
+        if binary_code_cols:
+            selected: list[str] = []
+            any_filled = False
+            row_invalid = False
+            for canonical_id, col_name in binary_code_cols.items():
+                try:
+                    parsed_flag = _parse_binary_cell(row[col_name])
+                except ValueError as exc:
+                    row_invalid = True
+                    out_of_schema.append(
+                        ParsedHumanSheetOutOfSchemaEntry(
+                            case_id=case_id,
+                            raw_value=str(row[col_name]),
+                            reason=f"Column '{col_name}': {exc}",
+                        )
+                    )
+                    continue
+                if parsed_flag is not None:
+                    any_filled = True
+                    if parsed_flag:
+                        selected.append(canonical_id)
+
+            explicit_no_code = False
+            if no_code_col is not None:
+                try:
+                    nc_flag = _parse_binary_cell(row[no_code_col])
+                    if nc_flag is not None:
+                        any_filled = True
+                        explicit_no_code = bool(nc_flag)
+                except ValueError as exc:
+                    row_invalid = True
+                    out_of_schema.append(
+                        ParsedHumanSheetOutOfSchemaEntry(
+                            case_id=case_id,
+                            raw_value=str(row[no_code_col]),
+                            reason=f"Column '{no_code_col}': {exc}",
+                        )
+                    )
+
+            if row_invalid:
+                ratings_by_case[case_id] = None
+            elif not any_filled:
+                ratings_by_case[case_id] = None
+                missing_ids.append(case_id)
+            elif explicit_no_code and selected:
+                ratings_by_case[case_id] = None
+                out_of_schema.append(
+                    ParsedHumanSheetOutOfSchemaEntry(
+                        case_id=case_id,
+                        raw_value=f"No_Code_Applies=1 + {selected}",
+                        reason="Row marks both No_Code_Applies=1 and positive code(s).",
+                    )
+                )
+            elif not selected and not snapshot.allow_empty_multicode:
+                ratings_by_case[case_id] = None
+                out_of_schema.append(
+                    ParsedHumanSheetOutOfSchemaEntry(
+                        case_id=case_id,
+                        raw_value="[]",
+                        reason="Empty multi-code assignment is disallowed by this protocol.",
+                    )
+                )
+            else:
+                ratings_by_case[case_id] = selected
+        else:
+            assert single_list_col is not None
+            raw_val = row[single_list_col]
+            if raw_val is None or (isinstance(raw_val, float) and pd.isna(raw_val)):
+                ratings_by_case[case_id] = None
+                missing_ids.append(case_id)
+                continue
+            raw_str = str(raw_val).strip()
+            if not raw_str:
+                ratings_by_case[case_id] = None
+                missing_ids.append(case_id)
+                continue
+            if raw_str.lower() in {"none", "no_code", "no code", "no code applies", "[]"}:
+                if snapshot.allow_empty_multicode:
+                    ratings_by_case[case_id] = []
+                else:
+                    ratings_by_case[case_id] = None
+                    out_of_schema.append(
+                        ParsedHumanSheetOutOfSchemaEntry(
+                            case_id=case_id,
+                            raw_value=raw_str,
+                            reason="Empty multi-code assignment is disallowed by this protocol.",
+                        )
+                    )
+                continue
+
+            tokens = [t.strip() for t in re.split(r"[,;]", raw_str) if t.strip()]
+            selected = []
+            seen: set[str] = set()
+            row_invalid = False
+            for tok in tokens:
+                canonical = assignable_lower.get(tok.lower())
+                if canonical is None:
+                    row_invalid = True
+                    out_of_schema.append(
+                        ParsedHumanSheetOutOfSchemaEntry(
+                            case_id=case_id,
+                            raw_value=tok,
+                            reason=f"'{tok}' is not an assignable code_id in the frozen protocol.",
+                        )
+                    )
+                elif canonical not in seen:
+                    seen.add(canonical)
+                    selected.append(canonical)
+            ratings_by_case[case_id] = None if row_invalid else selected
+
+    return ParsedHumanCodingSheet(
+        ratings_by_case_id=ratings_by_case,
+        missing_case_ids=missing_ids,
+        out_of_schema_entries=out_of_schema,
+        total_rows=len(ratings_by_case),
+    )

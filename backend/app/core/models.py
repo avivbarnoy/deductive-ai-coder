@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -621,6 +621,47 @@ class ProtocolVersion(BaseModel):
         return self
 
 
+class CalibrationRunRecord(BaseModel):
+    """Privacy-safe Stage 2 calibration summary persisted on ResearchProject (ZERO raw text)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str = Field(default_factory=lambda: f"cal_{uuid4().hex[:10]}")
+    timestamp_utc: datetime = Field(default_factory=utc_now)
+    protocol_version_id: str = Field(..., min_length=1, max_length=64)
+    snapshot_hash: str = ""
+    prompt_template_hash: str = ""
+    phase: Literal["pilot_2a", "formal_2b"] = "formal_2b"
+    is_unseen_assessment: bool = True
+    assessment_status: Literal[
+        "quick_pilot",
+        "unseen_formal_assessment",
+        "iterative_development_evidence",
+    ] = "unseen_formal_assessment"
+    total_corpus_n: int = Field(..., ge=1)
+    sample_n: int = Field(..., ge=1)
+    sampling_method: str = "lacy_riffe_95"
+    sampling_seed: int | None = None
+    coder_setup: list[str] = Field(default_factory=list)
+    ai_models_used: list[str] = Field(default_factory=list)
+    n_attempted: int = Field(..., ge=0)
+    n_usable: int = Field(..., ge=0)
+    n_ai_error: int = Field(default=0, ge=0)
+    n_missing_human: int = Field(default=0, ge=0)
+    n_dual_empty: int = Field(default=0, ge=0)
+    primary_alpha: float | None = None
+    primary_alpha_ci_lower: float | None = None
+    primary_alpha_ci_upper: float | None = None
+    percent_agreement: float | None = None
+    decision_band: str = "insufficient_or_undefined"
+    skew_or_rarity_warning: bool = False
+    skew_warning_reasons: list[str] = Field(default_factory=list)
+    human_human_alpha_all: float | None = None
+    human_human_alpha_ai_usable: float | None = None
+    metrics_payload: dict[str, Any] = Field(default_factory=dict)
+    repeatability_summary: dict[str, Any] | None = None
+
+
 class ResearchProject(BaseModel):
     """Portable, privacy-safe research project state (never persists raw participant data)."""
 
@@ -639,6 +680,10 @@ class ResearchProject(BaseModel):
     stage1_transcript: list[Stage1TranscriptTurn] = Field(default_factory=list)
     stage1_search_log: list[LiteratureSearchSuggestionRecord] = Field(default_factory=list)
     stage1_ai_calls_used: int = Field(default=0, ge=0)
+    calibration_history: list[CalibrationRunRecord] = Field(default_factory=list)
+    stage2_approved_version_id: str | None = None
+    stage2_gate_rationale: str = ""
+    stage2_pilot_case_indices: list[int] = Field(default_factory=list)
 
     @field_validator("project_id", mode="before")
     @classmethod

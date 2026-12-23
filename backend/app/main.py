@@ -14,6 +14,8 @@ from app.api.files import router as files_router
 from app.api.health import router as health_router
 from app.api.projects import router as projects_router
 from app.api.stage1 import router as stage1_router
+from app.api.stage2 import public_router as public_coder2_router
+from app.api.stage2 import router as stage2_router
 from app.core.config import Settings, get_settings
 from app.storage import BaseStore, InviteAlreadyExistsError, create_store, validate_invite_code
 
@@ -94,6 +96,8 @@ def create_app(
     app.include_router(projects_router)
     app.include_router(files_router)
     app.include_router(stage1_router)
+    app.include_router(stage2_router)
+    app.include_router(public_coder2_router)
 
     _mount_frontend(app, resolved_settings.resolve_frontend_dist_dir())
 
