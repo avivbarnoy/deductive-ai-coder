@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from io import BytesIO
 from pathlib import Path
-from zipfile import BadZipFile
 
 from docx import Document
 from docx.oxml.table import CT_Tbl
@@ -11,7 +10,6 @@ from docx.table import Table
 from docx.text.paragraph import Paragraph
 from pydantic import BaseModel, Field
 from pypdf import PdfReader
-from pypdf.errors import PdfReadError
 
 MAX_LITERATURE_FILE_BYTES = 15 * 1024 * 1024  # 15 MB
 DEFAULT_LITERATURE_CHAR_BUDGET = 60_000
@@ -40,10 +38,18 @@ class BudgetedDoc(BaseModel):
 
 
 def _format_docx_table(table: Table) -> str:
-    """Format a Word table as clean pipe-delimited markdown rows."""
+    """Format a Word table as clean pipe-delimited markdown rows, deduplicating merged cells."""
     formatted_rows: list[list[str]] = []
     for row in table.rows:
-        cells = [" ".join(cell.text.split()).replace("|", "\\|") for cell in row.cells]
+        seen_tcs: set[object] = set()
+        cells: list[str] = []
+        for cell in row.cells:
+            tc = getattr(cell, "_tc", None)
+            if tc is not None:
+                if tc in seen_tcs:
+                    continue
+                seen_tcs.add(tc)
+            cells.append(" ".join(cell.text.split()).replace("|", "\\|"))
         if any(cell for cell in cells):
             formatted_rows.append(cells)
 
@@ -64,30 +70,29 @@ def _extract_docx_with_tables(content: bytes) -> tuple[str, int]:
     """Extract paragraphs and tables from a .docx file in exact document order."""
     try:
         document = Document(BytesIO(content))
-    except (BadZipFile, KeyError, ValueError, OSError) as exc:
-        raise ValueError("Unable to read .docx file. Ensure it is a valid Word document.") from exc
+        body = document.element.body
+        if body is None:
+            return "", 0
 
-    blocks: list[str] = []
-    tables_extracted = 0
+        blocks: list[str] = []
+        tables_extracted = 0
 
-    body = document.element.body
-    if body is None:
-        return "", 0
+        for child in body.iterchildren():
+            if isinstance(child, CT_P):
+                paragraph = Paragraph(child, document)
+                text = paragraph.text.strip()
+                if text:
+                    blocks.append(text)
+            elif isinstance(child, CT_Tbl):
+                table = Table(child, document)
+                table_md = _format_docx_table(table)
+                if table_md:
+                    tables_extracted += 1
+                    blocks.append(table_md)
 
-    for child in body.iterchildren():
-        if isinstance(child, CT_P):
-            paragraph = Paragraph(child, document)
-            text = paragraph.text.strip()
-            if text:
-                blocks.append(text)
-        elif isinstance(child, CT_Tbl):
-            table = Table(child, document)
-            table_md = _format_docx_table(table)
-            if table_md:
-                tables_extracted += 1
-                blocks.append(table_md)
-
-    return "\n\n".join(blocks), tables_extracted
+        return "\n\n".join(blocks), tables_extracted
+    except Exception as exc:
+        raise ValueError(f"Could not parse DOCX document: {exc}") from exc
 
 
 def _extract_pdf_text(content: bytes) -> str:
@@ -99,8 +104,40 @@ def _extract_pdf_text(content: bytes) -> str:
             if page_text:
                 pages.append(page_text)
         return "\n\n".join(pages)
-    except (PdfReadError, ValueError, KeyError, OSError) as exc:
-        raise ValueError("Unable to read .pdf file. Ensure it is a valid, unencrypted PDF.") from exc
+    except Exception as exc:
+        raise ValueError(f"Could not parse PDF document: {exc}") from exc
+
+
+def _decode_plain_text(content: bytes) -> str:
+    """Decode plain text/markdown with UTF-8 BOM stripping, UTF-16 support, and safe fallback."""
+    try:
+        decoded = content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        decoded = None
+        if content.startswith((b"\xff\xfe", b"\xfe\xff")):
+            try:
+                decoded = content.decode("utf-16")
+            except UnicodeDecodeError:
+                decoded = None
+        elif len(content) >= 2 and len(content) % 2 == 0:
+            even_nuls = content[0::2].count(0)
+            odd_nuls = content[1::2].count(0)
+            pair_count = len(content) // 2
+            if odd_nuls > pair_count * 0.25 and even_nuls == 0:
+                try:
+                    decoded = content.decode("utf-16-le")
+                except UnicodeDecodeError:
+                    decoded = None
+            elif even_nuls > pair_count * 0.25 and odd_nuls == 0:
+                try:
+                    decoded = content.decode("utf-16-be")
+                except UnicodeDecodeError:
+                    decoded = None
+
+        if decoded is None:
+            decoded = content.decode("utf-8-sig", errors="replace")
+
+    return decoded.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
 def extract_document_text(filename: str, content: bytes) -> ExtractedDoc:
@@ -122,12 +159,7 @@ def extract_document_text(filename: str, content: bytes) -> ExtractedDoc:
 
     tables_extracted = 0
     if suffix in {".txt", ".md"}:
-        extracted_text = (
-            content.decode("utf-8", errors="replace")
-            .replace("\r\n", "\n")
-            .replace("\r", "\n")
-            .strip()
-        )
+        extracted_text = _decode_plain_text(content)
     elif suffix == ".pdf":
         extracted_text = _extract_pdf_text(content)
     elif suffix == ".docx":

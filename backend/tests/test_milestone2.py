@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import tomllib
+import zipfile
 from pathlib import Path
 
 import pandas as pd
@@ -307,6 +308,7 @@ def test_protocol_freezing_assignable_counts_hash_and_cognitive_load_warning() -
         draft_snapshot=ProtocolSnapshot(
             project_name="Multi Project",
             coding_mode="multi",
+            allow_hierarchy=True,
             codes=[CodeDefinition(code_id="G1", name="Header", is_assignable=False)],
         )
     )
@@ -329,14 +331,116 @@ def test_protocol_freezing_assignable_counts_hash_and_cognitive_load_warning() -
         CodeDefinition(code_id=f"H{i}", name=f"Header {i}", is_assignable=False)
         for i in range(1, 6)
     ]
-    snap_35 = ProtocolSnapshot(project_name="Boundary 35", codes=codes_35)
+    snap_35 = ProtocolSnapshot(project_name="Boundary 35", allow_hierarchy=True, codes=codes_35)
     assert snap_35.cognitive_load_warning is None
 
     # Cognitive load warning triggers at 36 assignable codes citing O'Connor & Joffe (2020)
     codes_36 = [*codes_35, CodeDefinition(code_id="C36", name="Code 36", is_assignable=True)]
-    snap_36 = ProtocolSnapshot(project_name="Over 35", codes=codes_36)
+    snap_36 = ProtocolSnapshot(project_name="Over 35", allow_hierarchy=True, codes=codes_36)
     assert snap_36.cognitive_load_warning is not None
     assert "O'Connor & Joffe (2020)" in snap_36.cognitive_load_warning or "O'Connor & Joffe, 2020" in snap_36.cognitive_load_warning
+
+
+def test_flat_codebook_rejects_non_assignable_and_server_enforces_draft_dirty_and_duplicate_freeze(
+    tmp_path: Path,
+) -> None:
+    # 1. Flat codebook rejects is_assignable=False
+    with pytest.raises(ValidationError, match="Non-assignable grouping codes require allow_hierarchy=True"):
+        ProtocolSnapshot(
+            project_name="Flat With Header",
+            allow_hierarchy=False,
+            codes=[
+                CodeDefinition(code_id="H1", name="Group Header", is_assignable=False),
+                CodeDefinition(code_id="A1", name="Alpha", is_assignable=True),
+            ],
+        )
+
+    # 2. freeze_current_draft rejects freezing an unchanged duplicate snapshot
+    project = ResearchProject(
+        draft_snapshot=ProtocolSnapshot(
+            project_name="Freeze Dedup Study",
+            coding_mode="single",
+            codes=[
+                CodeDefinition(code_id="A", name="Alpha"),
+                CodeDefinition(code_id="B", name="Beta"),
+            ],
+        )
+    )
+    v1 = project.freeze_current_draft("Initial freeze")
+    assert v1.version_id == "v1"
+    assert project.draft_dirty is False
+    with pytest.raises(ValueError, match="Working draft has no changes"):
+        project.freeze_current_draft("Duplicate freeze")
+
+    # 3. PUT /api/projects/{id} recomputes draft_dirty server-side even if client passes draft_dirty=False
+    settings = _make_settings(tmp_path, db_name="draft_dirty.sqlite3")
+    store = SQLiteStore(db_path=settings.SQLITE_DB_PATH)
+    app = create_app(settings=settings, store=store)
+
+    with TestClient(app) as client:
+        store.create_invite(code="DIRTY-TESTER", row_quota=200)
+        headers = {"X-Invite-Code": "DIRTY-TESTER"}
+
+        initial_snapshot = {
+            "project_name": "Dirty Tracking Study",
+            "coding_mode": "single",
+            "allow_empty_multicode": False,
+            "allow_hierarchy": False,
+            "codes": [
+                {"code_id": "A", "name": "Alpha"},
+                {"code_id": "B", "name": "Beta"},
+            ],
+        }
+        create_resp = client.post(
+            "/api/projects",
+            headers=headers,
+            json={"project_name": "Dirty Tracking Study", "draft_snapshot": initial_snapshot},
+        )
+        assert create_resp.status_code == 201
+        project_id = create_resp.json()["project_id"]
+
+        # Freeze v1
+        freeze_resp = client.put(
+            f"/api/projects/{project_id}",
+            headers=headers,
+            json={"freeze_note": "Freeze v1"},
+        )
+        assert freeze_resp.status_code == 200
+        assert freeze_resp.json()["active_version_id"] == "v1"
+        assert freeze_resp.json()["draft_dirty"] is False
+
+        # Re-freezing unchanged draft returns 422
+        dup_freeze = client.put(
+            f"/api/projects/{project_id}",
+            headers=headers,
+            json={"freeze_note": "Unchanged duplicate"},
+        )
+        assert dup_freeze.status_code == 422
+
+        # Modify draft while falsely sending draft_dirty=False -> server forces draft_dirty=True
+        modified_snapshot = {
+            **initial_snapshot,
+            "codes": [
+                {"code_id": "A", "name": "Alpha Revised"},
+                {"code_id": "B", "name": "Beta"},
+            ],
+        }
+        edit_resp = client.put(
+            f"/api/projects/{project_id}",
+            headers=headers,
+            json={"draft_snapshot": modified_snapshot, "draft_dirty": False},
+        )
+        assert edit_resp.status_code == 200
+        assert edit_resp.json()["draft_dirty"] is True
+
+        # Reverting draft to match v1 recomputes draft_dirty=False
+        revert_resp = client.put(
+            f"/api/projects/{project_id}",
+            headers=headers,
+            json={"draft_snapshot": initial_snapshot, "draft_dirty": True},
+        )
+        assert revert_resp.status_code == 200
+        assert revert_resp.json()["draft_dirty"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -374,6 +478,98 @@ def test_text_extract_docx_with_tables_pdf_txt_md_and_limits() -> None:
 
     with pytest.raises(ValueError, match="15 MB"):
         extract_document_text("huge.txt", b"a" * (MAX_LITERATURE_FILE_BYTES + 1))
+
+
+def test_text_extract_malformed_docx_xml_merged_table_cells_and_text_encodings(
+    tmp_path: Path,
+) -> None:
+    # 1. Malformed XML inside a ZIP with valid [Content_Types].xml and rels -> ValueError & HTTP 400 (not 500)
+    malformed_buf = io.BytesIO()
+    with zipfile.ZipFile(malformed_buf, "w") as zf:
+        zf.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/word/document.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+            "</Types>",
+        )
+        zf.writestr(
+            "_rels/.rels",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+            'Target="word/document.xml"/>'
+            "</Relationships>",
+        )
+        zf.writestr("word/document.xml", "<w:document><w:body><unclosed_tag>")
+    malformed_docx_bytes = malformed_buf.getvalue()
+
+    with pytest.raises(ValueError, match="Could not parse DOCX document"):
+        extract_document_text("corrupt.docx", malformed_docx_bytes)
+
+    settings = _make_settings(tmp_path, db_name="malformed_docx.sqlite3")
+    store = SQLiteStore(db_path=settings.SQLITE_DB_PATH)
+    app = create_app(settings=settings, store=store)
+    with TestClient(app) as client:
+        store.create_invite(code="PARSE-TESTER", row_quota=100)
+        resp = client.post(
+            "/api/files/extract-literature",
+            headers={"X-Invite-Code": "PARSE-TESTER"},
+            files=[
+                (
+                    "files",
+                    (
+                        "corrupt.docx",
+                        malformed_docx_bytes,
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    ),
+                )
+            ],
+        )
+        assert resp.status_code == 400
+        assert "Could not parse DOCX document" in resp.json()["detail"]
+
+        # Corrupt PDF also returns HTTP 400 (not 500)
+        bad_pdf_resp = client.post(
+            "/api/files/extract-literature",
+            headers={"X-Invite-Code": "PARSE-TESTER"},
+            files=[("files", ("corrupt.pdf", b"%PDF-1.4\n<<broken>>", "application/pdf"))],
+        )
+        assert bad_pdf_resp.status_code == 400
+        assert "Could not parse PDF document" in bad_pdf_resp.json()["detail"]
+
+    # 2. Horizontally merged cells in a .docx table are deduplicated cleanly
+    merged_doc = Document()
+    table = merged_doc.add_table(rows=2, cols=3)
+    merged_header = table.rows[0].cells[0].merge(table.rows[0].cells[2])
+    merged_header.text = "Merged Codebook Banner"
+    table.rows[1].cells[0].text = "C1"
+    table.rows[1].cells[1].text = "Policy Support"
+    table.rows[1].cells[2].text = "Explicit endorsement."
+    merged_buf = io.BytesIO()
+    merged_doc.save(merged_buf)
+
+    extracted_merged = extract_document_text("merged_table.docx", merged_buf.getvalue())
+    assert extracted_merged.tables_extracted == 1
+    assert extracted_merged.text.count("Merged Codebook Banner") == 1
+    assert "| C1 | Policy Support | Explicit endorsement. |" in extracted_merged.text
+
+    # 3. UTF-8 BOM, UTF-16, and binary junk decoding for .txt / .md
+    utf8_bom_doc = extract_document_text("bom_utf8.txt", b"\xef\xbb\xbfClean UTF-8 text")
+    assert utf8_bom_doc.text == "Clean UTF-8 text"
+    assert "\ufeff" not in utf8_bom_doc.text
+
+    utf16_bytes = "UTF-16 literature notes".encode("utf-16")
+    utf16_doc = extract_document_text("notes_utf16.txt", utf16_bytes)
+    assert utf16_doc.text == "UTF-16 literature notes"
+    assert "\ufeff" not in utf16_doc.text
+
+    junk_doc = extract_document_text("junk.txt", b"\x80\x81\x82\xff")
+    assert isinstance(junk_doc.text, str)
 
 
 def test_allocate_literature_budget_water_filling_fairness() -> None:
@@ -447,6 +643,31 @@ def test_data_io_csv_xlsx_sav_roundtrips_and_spss_mapping() -> None:
     assert len(sav_df) == 2
     assert set(sav_df.columns) == set(mapping.values())
     assert sav_df.loc[0, mapping["1st Question (Open)!"]] == "Support clean transit."
+
+
+def test_to_sav_bytes_handles_reserved_leading_symbols_and_non_ascii_columns() -> None:
+    tricky_df = pd.DataFrame(
+        {
+            "# of visits": [3, 5],
+            "$budget": [120.5, 250.0],
+            "é": ["First excerpt", "Second excerpt"],
+            "ü": ["Extra A", "Extra B"],
+        }
+    )
+    sav_bytes, mapping = to_sav_bytes(tricky_df)
+    assert len(mapping) == 4
+    assert len({name.lower() for name in mapping.values()}) == 4
+    for spss_name in mapping.values():
+        assert spss_name[0].isalpha() or spss_name[0] == "@"
+        assert not spss_name.startswith("#")
+        assert not spss_name.startswith("$")
+    assert mapping["é"] == "VAR_1"
+    assert mapping["ü"] == "VAR_2"
+
+    roundtripped = read_tabular_bytes("tricky.sav", sav_bytes)
+    assert len(roundtripped) == 2
+    assert set(roundtripped.columns) == set(mapping.values())
+    assert roundtripped.loc[0, mapping["é"]] == "First excerpt"
 
 
 def test_data_io_identifier_and_preferred_text_column_detection() -> None:

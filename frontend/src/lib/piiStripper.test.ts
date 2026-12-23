@@ -111,25 +111,54 @@ describe("piiStripper — strictly local browser PII stripping and merging", () 
     }
   });
 
-  it("scans inline PII patterns accurately for emails, phones, @handles, and 8+ digit IDs", () => {
+  it("unwraps ExcelJS rich-text hyperlinks, uncached formulas, and error objects without [object Object]", async () => {
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet("ComplexCells");
+    sheet.addRow(["link_col", "uncached_formula", "error_formula", "cached_formula", "response_text"]);
+
+    const row = sheet.addRow(["", "", "", "", "Clean participant statement."]);
+    row.getCell(1).value = {
+      text: {
+        richText: [{ text: "Visit " }, { text: "portal" }],
+      },
+      hyperlink: "https://example.org",
+    } as unknown as ExcelJS.CellValue;
+    row.getCell(2).value = { formula: "1+1" };
+    row.getCell(3).value = { formula: "1/0", result: { error: "#DIV/0!" } };
+    row.getCell(4).value = { formula: "2+2", result: 4 };
+
+    const rawBuffer = await workbook.xlsx.writeBuffer();
+    const dataset = await parseXlsxBufferLocally(rawBuffer as ArrayBuffer, "complex_cells.xlsx");
+
+    expect(dataset.rows).toHaveLength(1);
+    expect(dataset.rows[0].link_col).toBe("Visit portal");
+    expect(dataset.rows[0].uncached_formula).toBe("");
+    expect(dataset.rows[0].error_formula).toBe("");
+    expect(dataset.rows[0].cached_formula).toBe("4");
+    expect(JSON.stringify(dataset.rows)).not.toContain("[object Object]");
+  });
+
+  it("scans inline PII patterns accurately without flagging year ranges or score lists as phones", () => {
     const rows = [
       { case_id: "CASE_0001", text: "Clean policy opinion submitted on 2026-12-23 with 35 codes." },
       { case_id: "CASE_0002", text: "Contact me at researcher.test@example.edu for follow-up." },
-      { case_id: "CASE_0003", text: "Call my office on +31 6 1234 5678 regarding the survey." },
+      { case_id: "CASE_0003", text: "Call my office on +31 6 12345678 regarding the survey." },
       { case_id: "CASE_0004", text: "I posted this yesterday as @urban_planner on the forum." },
       { case_id: "CASE_0005", text: "My registration dossier number is 908172635." },
       {
         case_id: "CASE_0006",
         text: "Reach @policy_lead via lead@agency.gov or (555) 234-5678 about ID 44556677.",
       },
+      { case_id: "CASE_0007", text: "Trends between 2019-2021 showed scores were 10 20 30 40." },
+      { case_id: "CASE_0008", text: "Alternative local phone 06-12345678 or US +1-202-555-0143." },
     ];
 
     const report = scanInlinePiiPatterns(rows);
 
-    expect(report.totalFlaggedRows).toBe(5);
+    expect(report.totalFlaggedRows).toBe(6);
     expect(report.countsByType).toEqual({
       email: 2,
-      phone: 2,
+      phone: 3,
       social_handle: 2,
       long_numeric_id: 2,
     });
@@ -139,7 +168,12 @@ describe("piiStripper — strictly local browser PII stripping and merging", () 
       "CASE_0004",
       "CASE_0005",
       "CASE_0006",
+      "CASE_0008",
     ]);
+    // Confirm year range ("2019-2021") and short space-separated scores ("10 20 30 40") are not flagged
+    expect(report.flaggedRows.find((r) => r.caseId === "CASE_0007")).toBeUndefined();
+    // Confirm "+31 6 12345678" is flagged under phone
+    expect(report.flaggedRows.find((r) => r.caseId === "CASE_0003")?.types).toContain("phone");
     // Verify email was not double-counted as a @handle on CASE_0002
     const row2 = report.flaggedRows.find((r) => r.caseId === "CASE_0002");
     expect(row2?.types).toEqual(["email"]);
@@ -194,6 +228,63 @@ describe("piiStripper — strictly local browser PII stripping and merging", () 
     expect(dataset.caseIds).toHaveLength(0);
     expect(dataset.columns).toHaveLength(0);
     expect(dataset.identifierWarningColumns).toHaveLength(0);
+  });
+
+  it("preserves preexisting CASE_ID and AI_Code columns untouched using DAC_ prefixed output columns", () => {
+    const csv = [
+      "CASE_ID,AI_Code,response_text",
+      'ORIG-101,HUMAN_GOLD_1,"Support transit investment."',
+      'ORIG-102,HUMAN_GOLD_2,"Concerned about road tolls."',
+    ].join("\n");
+
+    const dataset = parseCsvTextLocally(csv, "preexisting_cols.csv");
+    const merged = mergeCodedResultsLocally(dataset, {
+      CASE_0001: {
+        AI_Code: "TRANSIT",
+        AI_Code_Label: "Transit Support",
+        AI_Protocol_Version: "v1",
+        AI_Model: "gemini-3.8-flash",
+        AI_Error: "",
+      },
+      CASE_0002: {
+        AI_Code: "COST",
+        AI_Code_Label: "Cost Concern",
+        AI_Protocol_Version: "v1",
+        AI_Model: "gemini-3.8-flash",
+        AI_Error: "",
+      },
+    });
+
+    expect(merged[0]).toEqual({
+      CASE_ID: "ORIG-101",
+      AI_Code: "HUMAN_GOLD_1",
+      response_text: "Support transit investment.",
+      DAC_CASE_ID: "CASE_0001",
+      DAC_AI_Code: "TRANSIT",
+      AI_Code_Label: "Transit Support",
+      AI_Protocol_Version: "v1",
+      AI_Model: "gemini-3.8-flash",
+      AI_Error: "",
+    });
+    expect(merged[1].CASE_ID).toBe("ORIG-102");
+    expect(merged[1].AI_Code).toBe("HUMAN_GOLD_2");
+    expect(merged[1].DAC_CASE_ID).toBe("CASE_0002");
+    expect(merged[1].DAC_AI_Code).toBe("COST");
+
+    // Also verifies incremental DAC_2_ fallback if DAC_AI_Code already exists
+    const nestedCsv = [
+      "case_id,AI_Code,DAC_AI_Code,response_text",
+      'ORIG-1,OLD_1,PREV_DAC,"Excerpt one"',
+    ].join("\n");
+    const nestedDataset = parseCsvTextLocally(nestedCsv, "nested_collision.csv");
+    const nestedMerged = mergeCodedResultsLocally(nestedDataset, {
+      CASE_0001: { AI_Code: "NEW_CODE" },
+    });
+    expect(nestedMerged[0].case_id).toBe("ORIG-1");
+    expect(nestedMerged[0].AI_Code).toBe("OLD_1");
+    expect(nestedMerged[0].DAC_AI_Code).toBe("PREV_DAC");
+    expect(nestedMerged[0].DAC_CASE_ID).toBe("CASE_0001");
+    expect(nestedMerged[0].DAC_2_AI_Code).toBe("NEW_CODE");
   });
 
   it("guides SPSS .sav users to export locally and validates helper heuristics", async () => {

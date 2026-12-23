@@ -220,6 +220,13 @@ def update_project(
     updates["updated_at_utc"] = now
     project = project.model_copy(update=updates)
 
+    # Always recompute draft_dirty server-side whenever an active frozen version exists,
+    # preventing client payloads from falsely marking a modified draft as clean.
+    active_version = project.get_active_version()
+    if active_version is not None:
+        server_dirty = project.draft_snapshot.snapshot_hash() != active_version.snapshot_hash
+        project = project.model_copy(update={"draft_dirty": server_dirty})
+
     if payload.freeze_note is not None:
         try:
             project.freeze_current_draft(note=payload.freeze_note)

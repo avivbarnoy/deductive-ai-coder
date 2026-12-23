@@ -206,8 +206,17 @@ const EMAIL_PATTERN = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const SOCIAL_HANDLE_PATTERN = /(?:^|[\s([{"',;:])@[A-Za-z0-9_]{2,30}\b/;
 const LONG_NUMERIC_ID_PATTERN = /(?<!\d)\d{8,}(?!\d)/;
 const ISO_OR_SLASH_DATE_PATTERN = /\b(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4})\b/g;
-const PHONE_CANDIDATE_PATTERN =
-  /(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?|\d{2,4}[\s.-])\d{2,4}(?:[\s.-]?\d{2,4}){1,3}/g;
+const YEAR_RANGE_PATTERN = /^\d{4}\s*-\s*\d{4}$/;
+const PHONE_STRUCTURE_PATTERNS: ReadonlyArray<RegExp> = [
+  // International with leading '+': e.g., +31 6 12345678, +31 6 1234 5678, +1-202-555-0143
+  /(?<!\w)\+\d{1,3}(?:[\s.-]?\(?\d{1,4}\)?)(?:[\s.-]?\d{2,10}){1,4}(?!\d)/g,
+  // Parenthesized area code: e.g., (555) 234-5678, (020) 1234 5678
+  /(?<!\d)\(\d{2,5}\)[\s.-]?\d{3,4}[\s.-]?\d{3,4}(?:[\s.-]?\d{1,4})?(?!\d)/g,
+  // Leading-zero national format: e.g., 06-12345678, 06 1234 5678, 020-7946-0958
+  /(?<!\d)0\d{1,4}[\s.-]\d{3,10}(?:[\s.-]\d{2,4})?(?!\d)/g,
+  // Standard 3-3-4 dashed or dotted format: e.g., 555-234-5678, 555.234.5678
+  /(?<!\d)\d{3}[-.]\d{3}[-.]\d{4}(?!\d)/g,
+];
 
 function tokenizeColumnName(columnName: string): string[] {
   const spaced = columnName
@@ -394,8 +403,8 @@ export function parseCsvTextLocally(csvText: string, filename = "dataset.csv"): 
   return buildParsedDataset(filename, "csv", columns, rows);
 }
 
-function excelCellValueToString(value: ExcelJS.CellValue): string {
-  if (value === null || value === undefined) {
+function excelCellValueToString(value: unknown, depth = 0): string {
+  if (value === null || value === undefined || depth > 8) {
     return "";
   }
   if (typeof value === "string") {
@@ -408,20 +417,48 @@ function excelCellValueToString(value: ExcelJS.CellValue): string {
     return value.toISOString();
   }
   if (typeof value === "object") {
-    if ("richText" in value && Array.isArray(value.richText)) {
-      return value.richText.map((part) => part.text ?? "").join("");
+    const obj = value as Record<string, unknown>;
+
+    // Error cells (e.g. { error: "#REF!" }): normalize to empty string.
+    if ("error" in obj) {
+      return "";
     }
-    if ("text" in value && typeof value.text === "string") {
-      return value.text;
+
+    // Rich text cells: { richText: Array<{ text?: unknown }> }.
+    if ("richText" in obj && Array.isArray(obj.richText)) {
+      return obj.richText
+        .map((part) => {
+          if (part && typeof part === "object" && "text" in part) {
+            return excelCellValueToString((part as { text?: unknown }).text, depth + 1);
+          }
+          return excelCellValueToString(part, depth + 1);
+        })
+        .join("");
     }
-    if ("result" in value) {
-      return excelCellValueToString(value.result as ExcelJS.CellValue);
+
+    // Hyperlink cells: { hyperlink: string, text?: unknown } (including nested richText).
+    if ("hyperlink" in obj) {
+      if (obj.text !== undefined && obj.text !== null) {
+        const unwrappedText = excelCellValueToString(obj.text, depth + 1);
+        if (unwrappedText.length > 0) {
+          return unwrappedText;
+        }
+      }
+      return typeof obj.hyperlink === "string" ? obj.hyperlink : "";
     }
-    if ("error" in value && typeof value.error === "string") {
-      return value.error;
+
+    // Formula cells: { formula: string, result?: unknown } / { sharedFormula: string, result?: unknown }.
+    if ("formula" in obj || "sharedFormula" in obj) {
+      if ("result" in obj && obj.result !== undefined && obj.result !== null) {
+        return excelCellValueToString(obj.result, depth + 1);
+      }
+      return "";
     }
+
+    // Unrecognized object shape: never fall through to "[object Object]".
+    return "";
   }
-  return String(value);
+  return "";
 }
 
 export async function parseXlsxBufferLocally(
@@ -568,16 +605,27 @@ export function stripDatasetLocally(
   };
 }
 
-function containsPhoneNumber(text: string): boolean {
+function scanAndMaskPhoneNumbers(text: string): { hasPhone: boolean; maskedText: string } {
   const withoutDates = text.replace(ISO_OR_SLASH_DATE_PATTERN, " ");
-  const matches = withoutDates.match(PHONE_CANDIDATE_PATTERN);
-  if (!matches) {
-    return false;
+  let hasPhone = false;
+  let masked = withoutDates;
+
+  for (const pattern of PHONE_STRUCTURE_PATTERNS) {
+    pattern.lastIndex = 0;
+    masked = masked.replace(pattern, (candidate) => {
+      const trimmed = candidate.trim();
+      if (YEAR_RANGE_PATTERN.test(trimmed)) {
+        return candidate;
+      }
+      const digits = trimmed.replace(/\D/g, "");
+      if (digits.length >= 9 && digits.length <= 15) {
+        hasPhone = true;
+        return " ";
+      }
+      return candidate;
+    });
   }
-  return matches.some((candidate) => {
-    const digits = candidate.replace(/\D/g, "");
-    return digits.length >= 7 && digits.length <= 15;
-  });
+  return { hasPhone, maskedText: masked };
 }
 
 export function scanInlinePiiPatterns(
@@ -608,7 +656,8 @@ export function scanInlinePiiPatterns(
 
     const textWithoutEmails = hasEmail ? text.replace(EMAIL_PATTERN, " ") : text;
 
-    if (containsPhoneNumber(textWithoutEmails)) {
+    const { hasPhone, maskedText: textWithoutPhones } = scanAndMaskPhoneNumbers(textWithoutEmails);
+    if (hasPhone) {
       rowTypes.push("phone");
       countsByType.phone += 1;
     }
@@ -618,7 +667,7 @@ export function scanInlinePiiPatterns(
       countsByType.social_handle += 1;
     }
 
-    if (LONG_NUMERIC_ID_PATTERN.test(textWithoutEmails)) {
+    if (LONG_NUMERIC_ID_PATTERN.test(textWithoutPhones)) {
       rowTypes.push("long_numeric_id");
       countsByType.long_numeric_id += 1;
     }
@@ -636,6 +685,21 @@ export function scanInlinePiiPatterns(
   };
 }
 
+function resolveOutputColumnName(baseName: string, usedLower: Set<string>): string {
+  if (!usedLower.has(baseName.toLowerCase())) {
+    usedLower.add(baseName.toLowerCase());
+    return baseName;
+  }
+  let candidate = `DAC_${baseName}`;
+  let counter = 2;
+  while (usedLower.has(candidate.toLowerCase())) {
+    candidate = `DAC_${counter}_${baseName}`;
+    counter += 1;
+  }
+  usedLower.add(candidate.toLowerCase());
+  return candidate;
+}
+
 export function mergeCodedResultsLocally(
   originalDataset: ParsedLocalDataset,
   codedRowsByCaseId: Record<string, Partial<CodedResultRow>> | Map<string, Partial<CodedResultRow>>
@@ -647,17 +711,36 @@ export function mergeCodedResultsLocally(
     return codedRowsByCaseId[caseId];
   };
 
+  // Reserve all preexisting original column names (case-insensitively) so researcher columns
+  // are never overwritten during local merge.
+  const usedLower = new Set<string>();
+  for (const col of originalDataset.columns) {
+    usedLower.add(col.toLowerCase());
+  }
+  for (const row of originalDataset.rows) {
+    for (const key of Object.keys(row)) {
+      usedLower.add(key.toLowerCase());
+    }
+  }
+
+  const caseIdCol = resolveOutputColumnName("CASE_ID", usedLower);
+  const aiCodeCol = resolveOutputColumnName("AI_Code", usedLower);
+  const aiCodeLabelCol = resolveOutputColumnName("AI_Code_Label", usedLower);
+  const aiProtocolVersionCol = resolveOutputColumnName("AI_Protocol_Version", usedLower);
+  const aiModelCol = resolveOutputColumnName("AI_Model", usedLower);
+  const aiErrorCol = resolveOutputColumnName("AI_Error", usedLower);
+
   return originalDataset.rows.map((originalRow, idx) => {
     const caseId = originalDataset.caseIds[idx] ?? generateCaseId(idx, originalDataset.rows.length);
     const coded = lookup(caseId);
     return {
-      CASE_ID: caseId,
+      [caseIdCol]: caseId,
       ...originalRow,
-      AI_Code: coded?.AI_Code ?? "",
-      AI_Code_Label: coded?.AI_Code_Label ?? "",
-      AI_Protocol_Version: coded?.AI_Protocol_Version ?? "",
-      AI_Model: coded?.AI_Model ?? "",
-      AI_Error: coded?.AI_Error ?? "",
+      [aiCodeCol]: coded?.AI_Code ?? "",
+      [aiCodeLabelCol]: coded?.AI_Code_Label ?? "",
+      [aiProtocolVersionCol]: coded?.AI_Protocol_Version ?? "",
+      [aiModelCol]: coded?.AI_Model ?? "",
+      [aiErrorCol]: coded?.AI_Error ?? "",
     };
   });
 }

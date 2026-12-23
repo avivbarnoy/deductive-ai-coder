@@ -255,17 +255,19 @@ def read_tabular_bytes(filename: str, content: bytes) -> pd.DataFrame:
                 f"Unable to parse Excel workbook '{safe_name}'. Ensure it is a valid .xlsx file."
             ) from exc
     elif suffix == ".sav":
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".sav") as tmp:
-            tmp.write(content)
-            tmp_path = Path(tmp.name)
+        tmp_path: Path | None = None
         try:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".sav") as tmp:
+                tmp_path = Path(tmp.name)
+                tmp.write(content)
             df, _meta = pyreadstat.read_sav(str(tmp_path))
         except Exception as exc:
             raise ValueError(
                 f"Unable to parse SPSS file '{safe_name}'. Ensure it is a valid .sav file."
             ) from exc
         finally:
-            tmp_path.unlink(missing_ok=True)
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
     else:  # pragma: no cover - guarded above
         raise ValueError(f"Unsupported dataset format: {suffix}")
 
@@ -303,22 +305,36 @@ def to_xlsx_bytes(df: pd.DataFrame, sheet_name: str = "coded_data") -> bytes:
 
 
 def _safe_spss_name(name: str, used_lower: set[str]) -> str:
-    """Map an arbitrary column name to a unique, SPSS-compliant variable identifier."""
-    candidate = re.sub(r"[^A-Za-z0-9_@#$]", "_", str(name))
+    """Map an arbitrary column name to a unique, SPSS-compliant variable identifier.
+
+    SPSS rejects leading '#', '$', digits, and reserved keywords; leading character must
+    match ^[A-Za-z@] and empty sanitized names receive unique VAR_1, VAR_2, ... fallbacks.
+    """
+    raw = str(name).strip()
+    candidate = re.sub(r"[^A-Za-z0-9_@]", "_", raw)
     candidate = re.sub(r"_+", "_", candidate).strip("_")
+
     if not candidate:
-        candidate = "var"
-    if not re.match(r"^[A-Za-z@#$]", candidate):
+        counter = 1
+        while f"var_{counter}" in used_lower:
+            counter += 1
+        fallback = f"VAR_{counter}"
+        used_lower.add(fallback.lower())
+        return fallback
+
+    if not re.match(r"^[A-Za-z@]", candidate):
         candidate = f"v_{candidate}"
     if candidate.upper() in SPSS_RESERVED_KEYWORDS:
         candidate = f"v_{candidate}"
-    candidate = candidate[:64].rstrip("_") or "var"
+    candidate = candidate[:64].rstrip("_")
+    if not candidate or not re.match(r"^[A-Za-z@]", candidate):
+        candidate = "VAR_1"
 
     base = candidate
     counter = 2
     while candidate.lower() in used_lower:
         suffix = f"_{counter}"
-        candidate = (base[: 64 - len(suffix)].rstrip("_") or "var") + suffix
+        candidate = (base[: 64 - len(suffix)].rstrip("_") or "VAR") + suffix
         counter += 1
     used_lower.add(candidate.lower())
     return candidate
@@ -338,14 +354,16 @@ def to_sav_bytes(df: pd.DataFrame) -> tuple[bytes, dict[str, str]]:
             sav_df[col] = series.fillna("").astype(str)
 
     labels = {mapping[str(col)]: f"Original column: {col}" for col in df.columns}
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".sav") as tmp:
-        tmp_path = Path(tmp.name)
+    tmp_path: Path | None = None
     try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".sav") as tmp:
+            tmp_path = Path(tmp.name)
         pyreadstat.write_sav(sav_df, str(tmp_path), column_labels=labels)
         payload = tmp_path.read_bytes()
         return payload, mapping
     finally:
-        tmp_path.unlink(missing_ok=True)
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 def dataframe_preview_rows(

@@ -156,6 +156,12 @@ class ProtocolSnapshot(BaseModel):
                     "parent_id is not allowed when allow_hierarchy is False "
                     f"(found on: {', '.join(with_parents)})."
                 )
+            non_assignable = [code.code_id for code in self.codes if not code.is_assignable]
+            if non_assignable:
+                raise ValueError(
+                    "Non-assignable grouping codes require allow_hierarchy=True "
+                    f"(found on: {', '.join(non_assignable)})."
+                )
         else:
             parent_map: dict[str, str | None] = {
                 code.code_id: code.parent_id for code in self.codes
@@ -234,6 +240,10 @@ class ProtocolSnapshot(BaseModel):
     def compute_hash(self) -> str:
         """Return SHA-256 hex digest of the canonical snapshot JSON."""
         return hashlib.sha256(self.canonical_json().encode("utf-8")).hexdigest()
+
+    def snapshot_hash(self) -> str:
+        """Alias for compute_hash() returning the SHA-256 hex digest of canonical snapshot JSON."""
+        return self.compute_hash()
 
 
 class Stage0DatasetSummary(BaseModel):
@@ -422,11 +432,22 @@ class ResearchProject(BaseModel):
             raise ValueError("Duplicate version_id values in project versions.")
         if self.active_version_id is not None and self.active_version_id not in set(version_ids):
             raise ValueError("active_version_id does not reference an existing ProtocolVersion.")
+
+        active_version = self.get_active_version()
+        if active_version is not None:
+            self.draft_dirty = self.draft_snapshot.snapshot_hash() != active_version.snapshot_hash
         return self
 
     def freeze_current_draft(self, note: str = "") -> ProtocolVersion:
         """Freeze the current working draft into an immutable hashed ProtocolVersion."""
         self.draft_snapshot.validate_for_freeze()
+        candidate_hash = self.draft_snapshot.snapshot_hash()
+        active_version = self.get_active_version()
+        if active_version is not None and active_version.snapshot_hash == candidate_hash:
+            raise ValueError(
+                "Working draft has no changes compared to the active frozen version."
+            )
+
         snapshot_copy = self.draft_snapshot.model_copy(deep=True)
         existing_ids = {v.version_id for v in self.versions}
         next_num = len(self.versions) + 1
@@ -439,7 +460,7 @@ class ResearchProject(BaseModel):
             version_id=version_id,
             note=note.strip(),
             snapshot=snapshot_copy,
-            snapshot_hash=snapshot_copy.compute_hash(),
+            snapshot_hash=candidate_hash,
         )
         self.versions.append(version)
         self.active_version_id = version.version_id

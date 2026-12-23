@@ -320,6 +320,13 @@ export function Stage0Triage({
     onLocalDatasetChange(null, null);
   }
 
+  function handlePiiHandlingModeChange(nextMode: PiiHandlingMode) {
+    if (nextMode !== "pii_local_strip" && (localDataset || strippedPayload || pastedText)) {
+      handleClearLocalMemory();
+    }
+    setPiiHandlingMode(nextMode);
+  }
+
   async function handleDirectFileChange(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     event.target.value = "";
@@ -693,7 +700,7 @@ export function Stage0Triage({
                     name="pii_handling_mode"
                     value={option.value}
                     checked={selected}
-                    onChange={() => setPiiHandlingMode(option.value)}
+                    onChange={() => handlePiiHandlingModeChange(option.value)}
                     className="mt-1 h-4 w-4 border-slate-300 text-indigo-700 focus:ring-indigo-700"
                   />
                   <span className="min-w-0 text-sm">
@@ -787,6 +794,11 @@ export function Stage0Triage({
                     onChange={handleLocalFileChange}
                     className="mt-1.5 block w-full text-xs text-slate-700 file:mr-3 file:rounded-md file:border-0 file:bg-indigo-50 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-indigo-800 hover:file:bg-indigo-100"
                   />
+                  <p className="mt-1.5 text-[11px] text-slate-600">
+                    Privacy tip: spreadsheet filenames and column headers are saved in study
+                    metadata, so avoid participant names in filenames (e.g., avoid{" "}
+                    <code className="font-mono">interviews_JaneDoe.xlsx</code>).
+                  </p>
                 </div>
               ) : (
                 <div className="space-y-2">
@@ -1053,6 +1065,11 @@ export function Stage0Triage({
                   onChange={handleDirectFileChange}
                   className="mt-1.5 block w-full text-xs text-slate-700 file:mr-3 file:rounded-md file:border-0 file:bg-indigo-50 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-indigo-800 hover:file:bg-indigo-100"
                 />
+                <p className="mt-1.5 text-[11px] text-slate-600">
+                  Privacy tip: filenames and column headers are recorded in study metadata, so do
+                  not include participant names in filenames (e.g., avoid{" "}
+                  <code className="font-mono">interviews_JaneDoe.xlsx</code>).
+                </p>
               </div>
 
               {isInspectingDirect && (
@@ -1313,7 +1330,9 @@ export function Stage0Triage({
           <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs leading-relaxed text-emerald-950">
             <strong className="font-semibold">Privacy guarantee:</strong> Raw participant text,
             dropped identifier columns, and full dataset rows are strictly excluded from stored
-            project JSON and the Methodological Appendix.
+            project JSON and the Methodological Appendix. Note that filenames and selected column
+            headers are logged in metadata, so avoid participant names in filenames (e.g., avoid{" "}
+            <code className="font-mono">interviews_JaneDoe.xlsx</code>).
           </div>
         </div>
       </aside>
