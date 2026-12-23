@@ -1,14 +1,48 @@
 import { useState } from "react";
 import { HealthFooter } from "./components/HealthFooter";
 import { InviteVerificationBar } from "./components/InviteVerificationBar";
+import { Stage0Triage } from "./components/Stage0Triage";
+import { Stage1Panel } from "./components/Stage1Panel";
 import { StagePlaceholderCards } from "./components/StagePlaceholderCards";
 import { StageProgressHeader } from "./components/StageProgressHeader";
 import { WORKFLOW_STAGES } from "./data/stages";
-import type { VerifyInviteResponse } from "./types/api";
+import {
+  clearLocalDataset,
+  type ParsedLocalDataset,
+  type StrippedDatasetPayload,
+} from "./lib/piiStripper";
+import type { ProjectResponse, VerifyInviteResponse } from "./types/api";
 
 export function App() {
   const [activeStageIndex, setActiveStageIndex] = useState(0);
   const [verifiedInvite, setVerifiedInvite] = useState<VerifyInviteResponse | null>(null);
+  const [activeInviteCode, setActiveInviteCode] = useState<string | null>(null);
+  const [activeProject, setActiveProject] = useState<ProjectResponse | null>(null);
+  const [localDataset, setLocalDataset] = useState<ParsedLocalDataset | null>(null);
+  const [strippedPayload, setStrippedPayload] = useState<StrippedDatasetPayload | null>(null);
+
+  function handleVerified(result: VerifyInviteResponse, inviteCode: string) {
+    setVerifiedInvite(result);
+    setActiveInviteCode(inviteCode);
+  }
+
+  function handleClearSession() {
+    clearLocalDataset(localDataset);
+    setVerifiedInvite(null);
+    setActiveInviteCode(null);
+    setActiveProject(null);
+    setLocalDataset(null);
+    setStrippedPayload(null);
+    setActiveStageIndex(0);
+  }
+
+  function handleLocalDatasetChange(
+    dataset: ParsedLocalDataset | null,
+    stripped: StrippedDatasetPayload | null
+  ) {
+    setLocalDataset(dataset);
+    setStrippedPayload(stripped);
+  }
 
   return (
     <div className="flex min-h-screen flex-col bg-slate-50 text-slate-900">
@@ -31,8 +65,8 @@ export function App() {
 
       <InviteVerificationBar
         verifiedInvite={verifiedInvite}
-        onVerified={setVerifiedInvite}
-        onClear={() => setVerifiedInvite(null)}
+        onVerified={handleVerified}
+        onClear={handleClearSession}
       />
 
       <StageProgressHeader
@@ -42,11 +76,30 @@ export function App() {
       />
 
       <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-8 sm:px-6 lg:px-8">
-        <StagePlaceholderCards
-          stages={WORKFLOW_STAGES}
-          activeStageIndex={activeStageIndex}
-          onSelectStage={setActiveStageIndex}
-        />
+        {activeStageIndex === 0 ? (
+          <Stage0Triage
+            activeInviteCode={activeInviteCode}
+            project={activeProject}
+            localDataset={localDataset}
+            strippedPayload={strippedPayload}
+            onLocalDatasetChange={handleLocalDatasetChange}
+            onProjectSaved={setActiveProject}
+            onAdvanceToStage1={() => setActiveStageIndex(1)}
+          />
+        ) : activeStageIndex === 1 && activeProject ? (
+          <Stage1Panel
+            activeInviteCode={activeInviteCode}
+            project={activeProject}
+            strippedPayload={strippedPayload}
+            onReturnToStage0={() => setActiveStageIndex(0)}
+          />
+        ) : (
+          <StagePlaceholderCards
+            stages={WORKFLOW_STAGES}
+            activeStageIndex={activeStageIndex}
+            onSelectStage={setActiveStageIndex}
+          />
+        )}
       </main>
 
       <HealthFooter />

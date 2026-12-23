@@ -3,12 +3,14 @@ from __future__ import annotations
 import re
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
+from typing import Any
 
 from pydantic import BaseModel, Field, computed_field
 
 # Firestore-safe, URL-safe invite code: 3-64 ASCII chars starting with alphanumeric.
 # Blocks "/", ".", "..", "__.*__", spaces, and control characters.
 INVITE_CODE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$")
+PROJECT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 
 
 def utc_now() -> datetime:
@@ -34,6 +36,29 @@ def validate_invite_code(code: str) -> str:
     if normalized is None:
         raise ValueError(
             "Invite code must be 3-64 characters, start with an ASCII letter or digit, "
+            "and contain only ASCII letters, digits, hyphens, or underscores."
+        )
+    return normalized
+
+
+def normalize_project_id(project_id: str) -> str | None:
+    """Trim surrounding whitespace and validate Firestore-safe project_id; return None if invalid."""
+    if not isinstance(project_id, str):
+        return None
+    if any((ord(ch) < 32 and ch not in ("\t", "\n", "\r")) or ord(ch) == 127 for ch in project_id):
+        return None
+    trimmed = project_id.strip(" \t\r\n")
+    if not trimmed or PROJECT_ID_PATTERN.fullmatch(trimmed) is None:
+        return None
+    return trimmed
+
+
+def validate_project_id(project_id: str) -> str:
+    """Validate and normalize a project_id; raise ValueError if invalid."""
+    normalized = normalize_project_id(project_id)
+    if normalized is None:
+        raise ValueError(
+            "project_id must be 1-128 characters, start with an ASCII letter or digit, "
             "and contain only ASCII letters, digits, hyphens, or underscores."
         )
     return normalized
@@ -73,6 +98,14 @@ class ProjectAlreadyExistsError(StorageError):
     """Raised when attempting to create a project with an existing project_id."""
 
 
+class ProjectNotFoundError(StorageError, KeyError):
+    """Raised when attempting to update or access a non-existent project_id."""
+
+
+class ProjectAccessDeniedError(StorageError, PermissionError):
+    """Raised when an invite code attempts to overwrite or access another owner's project."""
+
+
 class QuotaExceededError(StorageError):
     """Raised when requested row consumption exceeds an invite's remaining quota."""
 
@@ -104,6 +137,7 @@ class ProjectMetadata(BaseModel):
     protocol_version: str | None = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
+    project_data: dict[str, Any] | None = None
 
 
 class BaseStore(ABC):
@@ -140,8 +174,20 @@ class BaseStore(ABC):
         """Persist metadata for a research coding project."""
 
     @abstractmethod
-    def get_project(self, project_id: str) -> ProjectMetadata | None:
-        """Retrieve project metadata by project_id."""
+    def get_project(
+        self,
+        project_id: str,
+        owner_invite_code: str | None = None,
+    ) -> ProjectMetadata | None:
+        """Retrieve project metadata by project_id, optionally enforcing owner_invite_code."""
+
+    @abstractmethod
+    def update_project(
+        self,
+        project: ProjectMetadata,
+        owner_invite_code: str | None = None,
+    ) -> ProjectMetadata:
+        """Update an existing project, enforcing strict owner invite code isolation."""
 
     @abstractmethod
     def list_projects(self, owner_invite_code: str | None = None) -> list[ProjectMetadata]:
@@ -150,3 +196,6 @@ class BaseStore(ABC):
     @abstractmethod
     def close(self) -> None:
         """Release underlying storage resources."""
+
+
+StorageBackend = BaseStore

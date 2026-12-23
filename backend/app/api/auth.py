@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, Header, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
-from app.storage.base import BaseStore, normalize_invite_code
+from app.storage.base import BaseStore, InviteRecord, normalize_invite_code
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -44,3 +44,31 @@ def verify_invite(payload: VerifyInviteRequest, request: Request) -> VerifyInvit
         rows_used=invite.rows_used,
         remaining_rows=invite.remaining_rows,
     )
+
+
+def require_active_invite(
+    request: Request,
+    x_invite_code: str | None = Header(default=None, alias="X-Invite-Code"),
+) -> InviteRecord:
+    """FastAPI dependency enforcing a valid active invite code via X-Invite-Code header."""
+    if not x_invite_code:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing X-Invite-Code header.",
+        )
+
+    normalized_code = normalize_invite_code(x_invite_code)
+    if normalized_code is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or inactive invite code.",
+        )
+
+    store: BaseStore = request.app.state.store
+    invite = store.verify_invite(normalized_code)
+    if invite is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or inactive invite code.",
+        )
+    return invite

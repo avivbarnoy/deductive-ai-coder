@@ -10,9 +10,11 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.auth import router as auth_router
+from app.api.files import router as files_router
 from app.api.health import router as health_router
+from app.api.projects import router as projects_router
 from app.core.config import Settings, get_settings
-from app.storage import BaseStore, create_store
+from app.storage import BaseStore, InviteAlreadyExistsError, create_store, validate_invite_code
 
 
 def _mount_frontend(app: FastAPI, frontend_dist: Path) -> None:
@@ -49,6 +51,18 @@ def create_app(
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         application.state.store.initialize()
+        if resolved_settings.BOOTSTRAP_INVITE_CODE:
+            bootstrap_code = validate_invite_code(resolved_settings.BOOTSTRAP_INVITE_CODE)
+            if application.state.store.get_invite(bootstrap_code) is None:
+                try:
+                    application.state.store.create_invite(
+                        code=bootstrap_code,
+                        row_quota=resolved_settings.BOOTSTRAP_INVITE_QUOTA,
+                        label="Bootstrap Invite",
+                        is_active=True,
+                    )
+                except InviteAlreadyExistsError:
+                    pass
         try:
             yield
         finally:
@@ -73,6 +87,8 @@ def create_app(
 
     app.include_router(health_router)
     app.include_router(auth_router)
+    app.include_router(projects_router)
+    app.include_router(files_router)
 
     _mount_frontend(app, resolved_settings.resolve_frontend_dist_dir())
 

@@ -19,12 +19,16 @@ class Settings(BaseSettings):
         case_sensitive=True,
     )
 
-    APP_VERSION: str = "0.2.0-alpha.1"
+    APP_VERSION: str = "0.2.0-alpha.2"
     GIT_COMMIT_SHA: str = "dev"
 
     # Strictly server-side secret; never exposed by any API endpoint.
     GEMINI_API_KEY: SecretStr | None = None
     GEMINI_DEFAULT_MODEL: str = "gemini-3.8-flash"
+
+    # Optional local/pilot bootstrap invite code (disabled by default when unset)
+    BOOTSTRAP_INVITE_CODE: str | None = None
+    BOOTSTRAP_INVITE_QUOTA: int = Field(default=5000, ge=0)
 
     # Storage backend configuration
     STORAGE_BACKEND: Literal["sqlite", "firestore"] = "sqlite"
@@ -52,9 +56,9 @@ class Settings(BaseSettings):
         cleaned = str(value).strip()
         return cleaned if cleaned else "dev"
 
-    @field_validator("GEMINI_API_KEY", mode="before")
+    @field_validator("GEMINI_API_KEY", "BOOTSTRAP_INVITE_CODE", mode="before")
     @classmethod
-    def _normalize_gemini_key(cls, value: object) -> object:
+    def _normalize_optional_empty_strings(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():
             return None
         return value

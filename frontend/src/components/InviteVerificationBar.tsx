@@ -4,7 +4,7 @@ import type { VerifyInviteResponse } from "../types/api";
 
 interface InviteVerificationBarProps {
   verifiedInvite: VerifyInviteResponse | null;
-  onVerified: (result: VerifyInviteResponse) => void;
+  onVerified: (result: VerifyInviteResponse, inviteCode: string) => void;
   onClear: () => void;
 }
 
@@ -46,7 +46,7 @@ export function InviteVerificationBar({
     setErrorMessage(null);
     try {
       const result = await verifyInviteCode(trimmed);
-      onVerified(result);
+      onVerified(result, trimmed);
       setInviteCode("");
       setModalOpen(false);
     } catch (error) {

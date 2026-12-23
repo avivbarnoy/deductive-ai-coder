@@ -22,7 +22,7 @@ export const WORKFLOW_STAGES: WorkflowStage[] = [
       "PII / responsible-data triage checklist",
       "Study metadata and project record initialization",
     ],
-    milestoneStatus: "Planned for upcoming milestone",
+    milestoneStatus: "Active (Milestone 2)",
   },
   {
     index: 1,
@@ -37,7 +37,7 @@ export const WORKFLOW_STAGES: WorkflowStage[] = [
       "Inclusion/exclusion boundaries and edge-case rules",
       "Immutable frozen protocol version ready for calibration",
     ],
-    milestoneStatus: "Planned for upcoming milestone",
+    milestoneStatus: "Stage 0 summary & literature tester active",
   },
   {
     index: 2,

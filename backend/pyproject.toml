@@ -1,6 +1,6 @@
 [project]
 name = "deductive-ai-coder-backend"
-version = "0.2.0a1"
+version = "0.2.0a2"
 description = "FastAPI backend for Deductive AI Coder v2"
 requires-python = ">=3.11"
 dependencies = [
@@ -9,6 +9,12 @@ dependencies = [
     "pydantic>=2.9.0,<3.0.0",
     "pydantic-settings>=2.7.0,<3.0.0",
     "google-cloud-firestore>=2.19.0,<3.0.0",
+    "python-multipart>=0.0.18,<1.0.0",
+    "pypdf>=5.0.0,<7.0.0",
+    "python-docx>=1.1.2,<2.0.0",
+    "pandas>=2.2.0,<4.0.0",
+    "openpyxl>=3.1.5,<4.0.0",
+    "pyreadstat>=1.2.7,<2.0.0",
 ]
 
 [project.optional-dependencies]
